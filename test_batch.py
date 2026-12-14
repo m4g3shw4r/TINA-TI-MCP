@@ -110,7 +110,7 @@ class OfflineBatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runs[-1]["metrics"][0]["delta_max"], 2)
 
 
-class DesktopBatch(ParameterFixture):
+class BatchFixture(ParameterFixture):
     """Reuse the simulated editor, settings controls, menu, and real temporary exports."""
 
     def setUp(self):
@@ -136,7 +136,8 @@ class DesktopBatch(ParameterFixture):
                 return
         if hwnd == self.ok:
             page = 1 if self.stale else self.count
-            title = f"Demo - TR result{page}"
+            circuit = self.windows[self.editor].removesuffix(" - Schematic Editor")
+            title = f"{circuit} - TR result{page}"
             self.titles[self.owner] = title
             data = {"diagram_id": f"{page:024x}", "title": title}
             desktop.diagrams.return_value = {self.owner: data}
@@ -147,6 +148,10 @@ class DesktopBatch(ParameterFixture):
     async def execute(self, plan=SWEEP):
         args = {"editor_id": EDITOR["editor_id"], "plan": plan}
         return (await self.server.call_tool("tina_run_batch", args)).structured_content
+
+
+class DesktopBatch(BatchFixture):
+    """Exercise batch success, interruption and result association."""
 
     async def test_sweep_reuses_only_verified_diagram_and_collects_every_export(self):
         report = await self.execute()

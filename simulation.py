@@ -17,6 +17,7 @@ import batch
 import desktop
 import diagram_export
 import files
+import schematic
 import settings_dialog
 from desktop import Analysis, WindowKind
 from parameters import Parameters, validate
@@ -96,7 +97,8 @@ def _candidate(windows: dict[int, str], analysis: Analysis, kind: WindowKind,
         circuit, _, page = title.rpartition(" - ")
         if kind == WindowKind.DIAGRAM and not re.match(_PLOTS[analysis], page.strip(), re.I):
             continue
-        if circuit and circuit.casefold() != editor_title.rpartition(" - ")[0].casefold():
+        editor_name = editor_title.rpartition(" - ")[0].casefold().removesuffix(".tsc")
+        if circuit and circuit.casefold().removesuffix(".tsc") != editor_name:
             raise ValueError("Result title belongs to a different circuit. Check tina_status.")
         matches.append(hwnd)
     if len(matches) > 1:
@@ -221,21 +223,68 @@ async def _release_table(exe: Path, editor_id: str, table_id: str) -> None:
     raise ValueError("Editor did not return after DC export. Check TINA for a dialog.")
 
 
+async def _open_variant(exe: Path, editor_id: str, path: Path, digest: str) -> str:
+    """Open a generated copy in the selected editor. Return its ID only after title verification."""
+    owner = desktop.selected_editor(exe, editor_id)
+    menu = desktop.menu_item(gui.GetMenu(owner), ("file",)).hSubMenu
+    command = desktop.menu_item(menu, ("open",))
+    if command.hSubMenu or not 0 < command.wID <= 0xffff or len(str(path)) >= 260:
+        raise ValueError("Unsupported Open command or schematic path. Inspect TINA.")
+    if diagram_export.owned_dialogs(owner):
+        raise ValueError("Editor is busy. Close existing dialogs before opening a copy.")
+    _verify_editor(owner, exe, editor_id)
+    gui.PostMessage(owner, con.WM_COMMAND, command.wID, 0)
+    deadline = time.monotonic() + diagram_export.TIMEOUT_SECONDS
+    submitted = None
+    expected = {path.stem.casefold(), path.name.casefold()}
+    while time.monotonic() < deadline:
+        await asyncio.sleep(diagram_export.POLL_SECONDS)
+        dialogs = diagram_export.owned_dialogs(owner)
+        if len(dialogs) > 1 or (submitted and dialogs and dialogs != [submitted]):
+            raise ValueError("Unexpected dialog while opening schematic. Inspect TINA.")
+        if not submitted and dialogs:
+            _verify_editor(owner, exe, editor_id)
+            submitted = dialogs[0]
+            diagram_export.submit_file(owner, submitted, path, expected_sha256=digest)
+        elif submitted and not dialogs:
+            active = desktop.editor_window(owner, exe)
+            if active and active["title"].casefold().removesuffix(" - schematic editor") in expected:
+                return active["editor_id"]
+            if active and active["editor_id"] != editor_id:
+                raise ValueError("Unexpected active schematic. No analysis was requested.")
+    raise ValueError("Could not verify the generated schematic in the selected editor.")
+
+
 async def run_batch(exe: Path, root: Path, editor_id: str, cases: list[batch.Case],
-                    timeout_seconds: int, offset: int, limit: int) -> dict[str, object]:
+                    timeout_seconds: int, offset: int, limit: int, *,
+                    source: schematic.Snapshot | None = None) -> dict[str, object]:
     """Run prevalidated cases under one desktop lock. Keep completed exports on failure."""
     plots = _BatchPlots()
     collection = batch.Collection(offset, limit)
-    report = {"version": 1, "editor_id": editor_id, "plan": batch.preview(cases),
+    report = {"version": 1, "editor_id": editor_id, "plan": batch.preview(cases, source),
               "status": "completed", "runs": collection.runs}
     for index, case in enumerate(cases):
         stage = "analysis"
         try:
             await asyncio.sleep(0)
+            variant = None
+            if isinstance(case, batch.Variant):
+                stage = "prepare_schematic"
+                if source is None:
+                    raise ValueError("Component sweep is missing its source snapshot.")
+                desktop.selected_editor(exe, editor_id)
+                variant = batch.write_variant(root, source, case)
+                report["plan"]["runs"][index]["schematic"] = variant
+                stage = "open_schematic"
+                editor_id = await _open_variant(exe, editor_id, Path(variant["path"]), variant["sha256"])
+                report["active_editor_id"] = editor_id
+                stage = "analysis"
             page_size = batch.MAX_DC_ROWS if case.analysis == Analysis.DC_TABLE else 0
             data = await run(exe, root, editor_id, case.analysis, timeout_seconds, 0, page_size,
                              parameters=case.parameters, plots=plots)
             collection.add(case.name, case.analysis, data)
+            if variant:
+                collection.runs[-1]["schematic"] = variant
             if case.analysis == Analysis.DC_TABLE and index + 1 < len(cases):
                 stage = "close_dc_table"
                 await _release_table(exe, editor_id, data["table_id"])

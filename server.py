@@ -17,6 +17,7 @@ from pydantic import Field
 import batch
 import desktop
 import files
+import schematic
 from parameters import Parameters, validate
 from dc_table import parse_dc_table
 from results import summarize
@@ -160,8 +161,34 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_plan_batch(plan: batch.Plan) -> dict[str, object]:
-        """Validate and expand 2–16 named runs or a Cartesian parameter sweep offline."""
-        return batch.preview(batch.expand(plan))
+        """Preview 2–16 named runs, analysis settings or component variants without writing files."""
+        return batch.preview(*batch.prepare(root, plan))
+
+    @server.tool(annotations=READ)
+    @_report_errors
+    def tina_list_components(filename: Name, offset: Offset = 0, limit: Limit = 25) -> dict[str, object]:
+        """Inspect supported top-level R, L and C records in a workspace .tsc file. Values are SI."""
+        source = schematic.Snapshot.load(root, filename)
+        records = list(source.parts.values())
+        return {"filename": filename, "sha256": source.sha256, "total": len(records),
+                "components": [{"reference": p.reference, "unit": p.unit, "value": p.value}
+                               for p in records[offset:offset + limit]]}
+
+    @server.tool(annotations=CREATE)
+    @_report_errors
+    def tina_edit_components(source: Name, filename: Name, changes: schematic.Changes) -> dict[str, object]:
+        """Write a new .tsc with updated passive values. Supply exact reference keys and SI unit/value pairs."""
+        return schematic.Snapshot.load(root, source).write(root, filename, changes)
+
+    @server.tool(annotations=CREATE)
+    @_report_errors
+    def tina_prepare_component_sweep(plan: batch.ComponentSweep) -> dict[str, object]:
+        """Create a verified .tsc copy for each combination offline without starting TINA or simulating."""
+        cases, source = batch.prepare_variants(root, plan)
+        report = batch.preview(cases, source)
+        for case, run in zip(cases, report["runs"], strict=True):
+            run["schematic"] = batch.write_variant(root, source, case)
+        return report
 
     @server.tool(annotations=READ)
     @_report_errors
@@ -196,11 +223,12 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
             """Run a validated batch serially in one editor, collecting exports and first-run deltas.
 
             Timeout applies per analysis. Stops at the first execution error. May close DC result
-            tables it creates between runs. Inspect the report before starting another batch.
+            tables it creates between runs. Component sweeps open new schematic copies in the editor.
             """
             with desktop_action():
-                cases = batch.expand(plan)
-                return await simulation.run_batch(exe, root, editor_id, cases, timeout_seconds, offset, limit)
+                cases, source = batch.prepare(root, plan)
+                return await simulation.run_batch(exe, root, editor_id, cases, timeout_seconds, offset, limit,
+                                                  source=source)
 
         @server.tool(annotations=DESKTOP_ACTION)
         async def tina_run_analysis(

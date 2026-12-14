@@ -2,7 +2,7 @@
 
 This local [MCP](https://py.sdk.modelcontextprotocol.io/) server helps prepare circuits and read numeric simulation exports. It uses stdio. The client starts it on demand and closes it on disconnect. It never launches TINA, contacts hardware, opens network ports, or edits an existing circuit.
 
-**Default mode is offline.** It validates analysis parameters and reads installed examples and version information from disk. Experimental desktop mode can configure and run an analysis in an open TINA-TI 9 editor and return the exported readings in one MCP call. Live TINA compatibility remains unverified.
+**Default mode is offline.** It can inspect and edit passive components in new schematic copies, prepare component sweeps and validate analysis parameters. Experimental desktop mode can open generated variants in an existing TINA-TI 9 editor, run analyses and compare their exports. Live TINA compatibility remains unverified.
 
 ## Connect
 
@@ -36,6 +36,9 @@ Open the copy yourself in TINA-TI. Select an analysis and export a numeric trace
 | `tina_status` | Returns installation version, workspace and desktop availability. |
 | `tina_list_files` | Set `source` to `workspace` or `examples`. Optional `query` filters by substring. Returns names and total matches. |
 | `tina_copy_example` | Use an exact listed `example` and a fresh `filename` ending in .tsc. Copies up to 16 MiB. |
+| `tina_list_components` | Lists supported top-level resistors, capacitors and inductors by `filename`, with SI values and a source checksum. |
+| `tina_edit_components` | Applies 1–32 reference and value changes to a new .tsc copy. |
+| `tina_prepare_component_sweep` | Creates a workspace copy for each component combination without opening the editor. |
 | `tina_create_netlist` | Provide a new .cir `filename` and ASCII SPICE `text` with title, circuit body and final .END. Maximum 64 KiB after CRLF conversion. |
 | `tina_read_netlist` | Reads UTF-8 or ASCII .cir, .lib or .mod text up to 64 KiB by `filename`. |
 | `tina_read_results` | Reads a .txt, .csv or .tsv `filename` up to 8 MiB. Returns columns, rows, row count and full-table extrema. |
@@ -107,9 +110,58 @@ Use finite JSON numbers without unit suffixes. Both sweeps require an integer `p
 
 Omit `parameters` to keep TINA's current settings. DC operating-point tables take no parameters. When supplying an object, omitted switches and selectors retain their prior state. TINA may remember changes for future runs, including the selected DC input. The server never saves the schematic.
 
+## Edit schematic components
+
+Use a trusted workspace copy. For the example below call `tina_copy_example` with `example` set to `Filters_Others/10MHz LPF SK.TSC` and `filename` set to `filter.tsc`. Call `tina_list_components` with that filename. Check the labels, units and original values before editing.
+
+Pass these arguments to `tina_edit_components` to change R1 to 12 kΩ and C1 to 33 pF in a fresh file.
+
+```json
+{
+  "source": "filter.tsc",
+  "filename": "filter-edited.tsc",
+  "changes": {
+    "R1": {"unit": "ohm", "value": 12000},
+    "C1": {"unit": "F", "value": 3.3e-11}
+  }
+}
+```
+
+Use exact reference names and positive finite JSON numbers. Units are `ohm`, `F` and `H`. The response includes previous and new values, the new path and both SHA-256 checksums. Existing files are never replaced. Each edit starts from the saved file on disk. Unsaved changes in an open editor are outside this workflow.
+
+**Format limits.** This experimental reader uses layouts observed in the installed TINA-TI 9 examples. It supports single-circuit OBSS V1.10 files with passive record revisions 53, 54, 55, 57 and 66. Each change replaces one little-endian binary64 value in the corresponding top-level record. The reader checks framing, label, pin count, identity, field markers and the resulting values. Ambiguous references, unknown passive revisions and malformed records stop the operation. Macro internals, controlled sources, IC models, connectivity, tolerances and drawing geometry are outside the editor's scope.
+
+The format is undocumented. Binary and parser checks cannot establish that TINA loads the generated schematic or uses the requested value. Before relying on a sweep, open one disposable variant in TINA and verify the changed values under Edit → Properties. Only open trusted files. Structural checks do not validate embedded models or external references.
+
 ## Batch runs and parameter sweeps
 
-Start offline with `tina_plan_batch`. Pass either example below as the tool arguments. The planner validates **every run** before execution. It accepts 2–16 runs. The first run of each analysis type is the baseline for that type.
+Start offline with `tina_plan_batch`. Pass one of the following plans as the tool arguments. The planner validates **every run** before execution. It accepts 2–16 runs. The first run of each analysis type is the baseline for that type.
+
+### Sweep schematic values
+
+This example uses the same `filter.tsc` and keeps the AC analysis settings fixed. The first combination uses the original nominal values. The remaining three combinations are compared with it.
+
+```json
+{
+  "plan": {
+    "source": "filter.tsc",
+    "analysis": "ac_transfer",
+    "parameters": {"start_hz": 1000, "end_hz": 100000000, "points": 401, "spacing": "logarithmic"},
+    "component_axes": {
+      "R1": {"unit": "ohm", "values": [10000, 12000]},
+      "C1": {"unit": "F", "values": [2.7e-11, 3.3e-11]}
+    }
+  }
+}
+```
+
+Use the same plan in any of these modes.
+
+- `tina_plan_batch` checks references, units, values and analysis settings without writing files.
+- `tina_prepare_component_sweep` builds all variants offline. Up to eight component axes are supported. References are sorted alphabetically and the last varies fastest. Each copy starts from the same snapshot. A write failure can leave completed copies in the workspace.
+- `tina_run_batch` in desktop mode takes the plan and a verified `editor_id`. It creates each variant as needed, verifies its checksum in a classic File → Open dialog and waits for the generated name in the same editor window. It then runs and exports the analysis. Each collected run includes a `schematic` entry with its component changes, source and variant checksums. The JSON report links these to the result file and baseline deltas. The last schematic stays active and prior tabs may remain open. Use `tina_status` to refresh editor IDs.
+
+Preparation and execution are separate operations. Each reads the source again and creates fresh copies. Prepare only when you want files for inspection. For automatic comparison, run the plan directly. A sweep of 16 copies of a 16 MiB source may require 256 MiB for schematics plus space for results.
 
 ### Sweep settings
 
@@ -125,7 +177,7 @@ The following plan compares two end times and two integration methods in four tr
 }
 ```
 
-Each axis accepts explicit values for one field from the parameter examples above. The planner sorts field names alphabetically and takes every combination, with the last field varying fastest. Array order is preserved. Keep fixed fields in `base` separate from the axes. A sweep can vary supported DC sweep, AC transfer or transient settings. It does not edit schematic component values. For a resistor sweep within one DC transfer analysis, use the resistor's selectable TINA input name and specify endpoints in ohms.
+Each axis accepts explicit values for one field from the parameter examples above. The planner sorts field names alphabetically and takes every combination, with the last field varying fastest. Array order is preserved. Keep fixed fields in `base` separate from the axes. Use `axes` for analysis settings or `component_axes` for schematic values. For a resistor sweep within one DC transfer analysis, use the resistor's selectable TINA input name and specify endpoints in ohms.
 
 ### Named batch
 
@@ -151,7 +203,7 @@ Only in desktop mode, add the verified `editor_id` beside `plan` and call `tina_
 
 Every successful export has a distinct filename and SHA-256 checksum. The response and a new `tina-batch-<random>.json` workspace report contain the plan, collected runs, settings, filenames, checksums and requested comparison page. The report uses version 1. Check `report_filename` or `report_error` in the response. A failed analysis, export or DC table dismissal stops the batch without retries. Inspect `status`, `failure`, `collected` and `skipped` before proceeding. Cancellation can leave raw exports without a report. No previous files are overwritten.
 
-`timeout_seconds` applies to each analysis. The project allows 1,200 seconds per MCP tool call to cover 16 runs with up to 40 seconds for each analysis, 15 seconds for export and 15 seconds for intermediate DC table dismissal, plus processing. Other clients may need a longer timeout than their default.
+`timeout_seconds` applies to each analysis. The project allows 1,440 seconds per MCP tool call to cover 16 runs with up to 40 seconds for each analysis and 15 seconds each for opening a copy, exporting and intermediate DC table dismissal, plus processing. Other clients may need a longer timeout than their default.
 
 ### Compare results offline
 
@@ -166,7 +218,7 @@ Run `.\.venv\Scripts\python.exe -B -m unittest test_batch -v` for the offline ba
 
 ## Experimental Windows analysis and extraction
 
-Only use a trusted, disposable schematic. Add `'--desktop'` to the server argument list and reconnect when ready. Remove the flag and reconnect to disable desktop access. No tool launches TINA or opens a circuit. Desktop actions can open dialogs and change focus.
+Only use a trusted, disposable schematic. Add `'--desktop'` to the server argument list and reconnect when ready. Remove the flag and reconnect to disable desktop access. No tool launches TINA. Component sweeps can open generated copies in a running editor. Desktop actions can open dialogs and change focus.
 
 ### Run and extract in one call
 

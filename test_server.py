@@ -42,7 +42,8 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tools, {"tina_status", "tina_list_files", "tina_copy_example",
                                          "tina_create_netlist", "tina_read_netlist", "tina_read_results",
                                          "tina_read_dc_table", "tina_validate_parameters",
-                                         "tina_plan_batch", "tina_compare_results"})
+                                         "tina_plan_batch", "tina_compare_results", "tina_edit_components",
+                                         "tina_list_components", "tina_prepare_component_sweep"})
 
                 async def call(tool, **arguments):
                     result = await client.call_tool(tool, arguments)

@@ -83,7 +83,7 @@ def dc_button(owner: int, *, close: bool = False) -> int:
     return buttons[0]
 
 
-def _dialogs(owner: int) -> list[int]:
+def owned_dialogs(owner: int) -> list[int]:
     """Find visible native dialogs owned directly by the selected TINA window."""
     thread = win32process.GetWindowThreadProcessId(owner)
     matches = []
@@ -99,12 +99,15 @@ def _dialogs(owner: int) -> list[int]:
     return matches
 
 
-def _controls(dialog: int, explicit_text: bool) -> tuple[int, int]:
-    """Require an unambiguous classic Save dialog and a text-only destination."""
-    if gui.GetWindowText(dialog).casefold() not in {"save", "save as", "export", "export as",
-                                                   "export to text", "export as text", "export text file",
-                                                   "save as text", "save dc results", "save to file"}:
-        raise ValueError("Unexpected TINA dialog. Check the export manually.")
+def _controls(dialog: int, explicit_text: bool, *, opening: bool = False) -> tuple[int, int]:
+    """Require an unambiguous classic Open or Save dialog."""
+    titles = {"open", "open circuit", "open schematic"} if opening else {
+        "save", "save as", "export", "export as", "export to text", "export as text",
+        "export text file", "save as text", "save dc results", "save to file",
+    }
+    action = "open" if opening else "save"
+    if gui.GetWindowText(dialog).casefold() not in titles:
+        raise ValueError("Unexpected TINA dialog. Inspect TINA manually.")
     edits, buttons, types = [], [], []
 
     def collect(hwnd: int, _: object) -> bool:
@@ -116,7 +119,7 @@ def _controls(dialog: int, explicit_text: bool) -> tuple[int, int]:
             parent = gui.GetParent(hwnd)
             if ident == FILENAME_EDIT or gui.GetDlgCtrlID(parent) == FILENAME_COMBO:
                 edits.append(hwnd)
-        elif kind == "button" and ident == con.IDOK and control_text(hwnd).replace("&", "").casefold() == "save":
+        elif kind == "button" and ident == con.IDOK and control_text(hwnd).replace("&", "").casefold() == action:
             buttons.append(hwnd)
         elif kind == "combobox" and ident == FILE_TYPE_COMBO:
             types.append(control_text(hwnd).casefold())
@@ -124,20 +127,28 @@ def _controls(dialog: int, explicit_text: bool) -> tuple[int, int]:
 
     gui.EnumChildWindows(dialog, collect, None)
     if len(edits) != 1 or len(buttons) != 1:
-        raise ValueError("Cannot identify the filename and Save controls. Export manually.")
-    if (types or not explicit_text) and (len(types) != 1 or "(*.txt)" not in types[0]):
+        raise ValueError(f"Cannot identify the filename and {action} controls. Inspect TINA.")
+    if not opening and (types or not explicit_text) and (len(types) != 1 or "(*.txt)" not in types[0]):
         raise ValueError("Export format is unverified. Choose text in TINA and export manually.")
     return edits[0], buttons[0]
 
 
-def _save(owner: int, dialog: int, path: Path, explicit_text: bool) -> None:
-    """Set and verify only the generated path. Never approve replacement prompts."""
-    edit, button = _controls(dialog, explicit_text)
+def submit_file(owner: int, dialog: int, path: Path, *, explicit_text: bool = False,
+                expected_sha256: str | None = None) -> None:
+    """Verify a fresh save path or a generated schematic's hash before submitting."""
+    opening = expected_sha256 is not None
+    edit, button = _controls(dialog, explicit_text, opening=opening)
     if not send_control(edit, con.WM_SETTEXT, 0, ctypes.create_unicode_buffer(str(path))):
         raise ValueError("TINA refused the generated filename.")
-    if (_dialogs(owner) != [dialog] or _controls(dialog, explicit_text) != (edit, button)
-            or control_text(edit) != str(path) or path.exists() or path.is_symlink() or path.is_junction()):
+    if opening:
+        data = files.read_file(path, files.SCHEMATIC_BYTES)
+        if hashlib.sha256(data).hexdigest() != expected_sha256:
+            raise ValueError("Schematic copy changed before opening. Inspect the workspace.")
+    elif path.exists() or path.is_symlink() or path.is_junction():
         raise ValueError("Export target changed. Inspect the dialog before retrying.")
+    if (owned_dialogs(owner) != [dialog] or _controls(dialog, explicit_text, opening=opening) != (edit, button)
+            or control_text(edit) != str(path)):
+        raise ValueError("File dialog changed. Inspect TINA before retrying.")
     gui.PostMessage(button, con.BM_CLICK, 0, 0)
 
 
@@ -180,7 +191,7 @@ async def _export(exe: Path, owner: int, selected: dict[str, str], path: Path,
         identity = desktop.diagram_window
         target, message = owner, con.WM_COMMAND
         command, explicit_text = _export_command(gui.GetMenu(owner))
-    if _dialogs(owner) or identity(owner, exe) != selected:
+    if owned_dialogs(owner) or identity(owner, exe) != selected:
         raise ValueError("Result window changed or busy. Check tina_status again.")
     deadline = time.monotonic() + TIMEOUT_SECONDS
     gui.PostMessage(target, message, command, 0)
@@ -190,12 +201,12 @@ async def _export(exe: Path, owner: int, selected: dict[str, str], path: Path,
         await asyncio.sleep(POLL_SECONDS)
         if identity(owner, exe, allow_disabled=True) != selected:
             raise ValueError("Result window changed during export. Check tina_status.")
-        opened = _dialogs(owner)
+        opened = owned_dialogs(owner)
         if len(opened) > 1 or (dialog and opened and opened != [dialog]):
             raise ValueError("Unexpected TINA dialog. Check the export manually.")
         if dialog is None and opened:
             dialog = opened[0]
-            _save(owner, dialog, path, explicit_text)
+            submit_file(owner, dialog, path, explicit_text=explicit_text)
         elif dialog and not opened and gui.IsWindowEnabled(owner):
             data = _closed_file(path)
             if data is not None and data == previous:

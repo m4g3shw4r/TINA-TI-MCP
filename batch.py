@@ -4,6 +4,7 @@ import hashlib
 from itertools import product
 import math
 from pathlib import Path
+import secrets
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, ValidationError
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, Stri
 from dc_table import parse_dc_table
 from desktop import Analysis
 import files
+import schematic
 from parameters import Parameters, validate
 from results import summarize
 
@@ -52,7 +54,64 @@ class Sweep(BaseModel):
     axes: dict[Name, Values] = Field(min_length=1, max_length=5)
 
 
-Plan = Batch | Sweep
+class ComponentAxis(BaseModel):
+    """Explicit positive values in the component's base SI unit."""
+
+    model_config = _OPTIONS
+    unit: schematic.Unit
+    values: list[schematic.Value] = Field(min_length=1, max_length=MAX_RUNS)
+
+
+class ComponentSweep(BaseModel):
+    """One source schematic and analysis with a Cartesian grid of component settings."""
+
+    model_config = _OPTIONS
+    source: Annotated[str, Field(min_length=1, max_length=180)]
+    analysis: Analysis
+    parameters: Parameters | None = None
+    component_axes: dict[schematic.Reference, ComponentAxis] = Field(min_length=1, max_length=8)
+
+
+class Variant(Case):
+    """One planned run with verified component values in an independent schematic."""
+
+    components: schematic.Changes
+
+
+Plan = Batch | Sweep | ComponentSweep
+
+
+def prepare_variants(root: Path, plan: ComponentSweep) -> tuple[list[Variant], schematic.Snapshot]:
+    """Validate the complete grid and read the source once. No files are created."""
+    keys = sorted(plan.component_axes)
+    axes = [plan.component_axes[key] for key in keys]
+    if not 2 <= math.prod(len(axis.values) for axis in axes) <= MAX_RUNS:
+        raise ValueError(f"Component sweep must expand to 2–{MAX_RUNS} runs.")
+    if plan.parameters is not None:
+        validate(plan.analysis, plan.parameters)
+    snapshot = schematic.Snapshot.load(root, plan.source)
+    cases = []
+    for index, values in enumerate(product(*(axis.values for axis in axes)), 1):
+        changes = {key: schematic.Setting(unit=axis.unit, value=value)
+                   for key, axis, value in zip(keys, axes, values, strict=True)}
+        snapshot.check(changes)
+        cases.append(Variant(name=f"run-{index:02d}", analysis=plan.analysis,
+                             parameters=plan.parameters, components=changes))
+    return cases, snapshot
+
+
+def prepare(root: Path, plan: Plan) -> tuple[list[Case], schematic.Snapshot | None]:
+    """Preflight a batch, pinning one source snapshot for the entire component sweep."""
+    if isinstance(plan, ComponentSweep):
+        variants, snapshot = prepare_variants(root, plan)
+        return list(variants), snapshot
+    return expand(plan), None
+
+
+def write_variant(root: Path, snapshot: schematic.Snapshot, case: Variant) -> dict:
+    """Write a uniquely named copy so an open document never shares its basename."""
+    filename = f"tina-{secrets.token_hex(8)}-{case.name}.tsc"
+    return snapshot.write(root, filename, case.components)
 
 
 def _expand(sweep: Sweep) -> list[Case]:
@@ -73,7 +132,7 @@ def _expand(sweep: Sweep) -> list[Case]:
     return runs
 
 
-def expand(plan: Plan) -> list[Case]:
+def expand(plan: Batch | Sweep) -> list[Case]:
     """Return every validated run in order or raise ValueError before any desktop action."""
     cases = plan.runs if isinstance(plan, Batch) else _expand(plan)
     if len({case.name.casefold() for case in cases}) != len(cases):
@@ -87,10 +146,11 @@ def expand(plan: Plan) -> list[Case]:
     return cases
 
 
-def preview(cases: list[Case]) -> dict:
+def preview(cases: list[Case] | list[Variant], snapshot: schematic.Snapshot | None = None) -> dict:
     """Describe a validated batch with explicit baselines and normalized parameters."""
     first = {}
-    return {"run_count": len(cases), "runs": [
+    source = {"source": snapshot.source, "source_sha256": snapshot.sha256} if snapshot else {}
+    return {**source, "run_count": len(cases), "runs": [
         {**case.model_dump(mode="json", exclude_none=True),
          "baseline": first.setdefault(case.analysis, case.name)} for case in cases
     ]}
