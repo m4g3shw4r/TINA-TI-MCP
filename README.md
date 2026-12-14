@@ -2,7 +2,7 @@
 
 This local [MCP](https://py.sdk.modelcontextprotocol.io/) server helps prepare circuits and read numeric simulation exports. It uses stdio. The client starts it on demand and closes it on disconnect. It never launches TINA, contacts hardware, opens network ports, or edits an existing circuit.
 
-**Default mode is offline.** It can inspect and edit passive components in new schematic copies, prepare component sweeps and validate analysis parameters. Experimental desktop mode can open generated variants in an existing TINA-TI 9 editor, run analyses and compare their exports. Live TINA compatibility remains unverified.
+**Default mode is offline.** It can inspect and edit passives and independent voltage and current sources in new schematic copies, prepare sweeps and validate analysis parameters. Experimental desktop mode can open generated variants in an existing TINA-TI 9 editor, run analyses and compare their exports. Live TINA compatibility remains unverified.
 
 ## Connect
 
@@ -36,7 +36,7 @@ Open the copy yourself in TINA-TI. Select an analysis and export a numeric trace
 | `tina_status` | Returns installation version, workspace and desktop availability. |
 | `tina_list_files` | Set `source` to `workspace` or `examples`. Optional `query` filters by substring. Returns names and total matches. |
 | `tina_copy_example` | Use an exact listed `example` and a fresh `filename` ending in .tsc. Copies up to 16 MiB. |
-| `tina_list_components` | Lists supported top-level resistors, capacitors and inductors by `filename`, with SI values and a source checksum. |
+| `tina_list_components` | Lists editable passive and source fields by `filename`, with units, values and a source checksum. Each generator can have several entries. |
 | `tina_edit_components` | Applies 1–32 reference and value changes to a new .tsc copy. |
 | `tina_prepare_component_sweep` | Creates a workspace copy for each component combination without opening the editor. |
 | `tina_create_netlist` | Provide a new .cir `filename` and ASCII SPICE `text` with title, circuit body and final .END. Maximum 64 KiB after CRLF conversion. |
@@ -127,9 +127,37 @@ Pass these arguments to `tina_edit_components` to change R1 to 12 kΩ and C1 to 
 }
 ```
 
-Use exact reference names and positive finite JSON numbers. Units are `ohm`, `F` and `H`. The response includes previous and new values, the new path and both SHA-256 checksums. Existing files are never replaced. Each edit starts from the saved file on disk. Unsaved changes in an open editor are outside this workflow.
+Use exact keys from `tina_list_components` and finite JSON numbers. Passive values in `ohm`, `F` and `H` must be positive. The response includes previous and new values, the new path and both SHA-256 checksums. Existing files are never replaced. Each edit starts from the saved file on disk. Unsaved changes in an open editor are outside this workflow.
 
-**Format limits.** This experimental reader uses layouts observed in the installed TINA-TI 9 examples. It supports single-circuit OBSS V1.10 files with passive record revisions 53, 54, 55, 57 and 66. Each change replaces one little-endian binary64 value in the corresponding top-level record. The reader checks framing, label, pin count, identity, field markers and the resulting values. Ambiguous references, unknown passive revisions and malformed records stop the operation. Macro internals, controlled sources, IC models, connectivity, tolerances and drawing geometry are outside the editor's scope.
+### Voltage and current sources
+
+Use the plain label for a DC source. For a generator, use the listed `label@parameter` key. The editor keeps the existing waveform type. The field names follow the installed TINA 9 help under Signal Editor → Standard excitations. The mapping to binary fields is inferred from examples.
+
+| Example key | Meaning | Accepted unit and range |
+|---|---|---|
+| `Vs`, `IS1` | DC voltage or current | `V` or `A`, signed including zero |
+| `Vin@offset` | Generator DC level | `V` or `A`, signed including zero |
+| `ILOAD@amplitude` | Waveform amplitude | `V` or `A`, signed including zero |
+| `Vin@frequency` | Sinusoidal, square or triangle frequency | `Hz`, positive |
+| `Vin@phase` | Sinusoidal phase | `deg`, signed |
+| `ILOAD@edge` | Square wave rise/fall time | `s`, zero to half the period |
+| `VG1@width` | Pulse width | `s`, positive |
+| `IG1@delay` | Unit step time | `s`, nonnegative |
+
+For a mixed edit, copy `Current Measurement/Shunt Amplifier 12V_2.TSC` to `shunt.tsc` with `tina_copy_example`. Check its fields, then call `tina_edit_components` with these arguments.
+
+```json
+{
+  "source": "shunt.tsc",
+  "filename": "shunt-edited.tsc",
+  "changes": {
+    "Vs": {"unit": "V", "value": 11},
+    "ILOAD@amplitude": {"unit": "A", "value": 0.25}
+  }
+}
+```
+
+**Format limits.** This experimental reader uses layouts observed in the installed TINA-TI 9 examples. It supports single-circuit OBSS V1.10 files with record revisions 53, 54, 55, 57 and 66. Each change replaces one little-endian binary64 value in the corresponding top-level record. The reader checks framing, label, pin count, identity, field markers and the resulting values. Ambiguous passive references, unknown passive revisions and malformed recognized layouts stop the operation. Duplicate source labels, unsupported source revisions and unfamiliar waveforms are omitted. General waveforms expose only the DC offset. Macro internals, controlled sources, internal resistance, IC models, connectivity, tolerances and drawing geometry are outside the editor's scope.
 
 The format is undocumented. Binary and parser checks cannot establish that TINA loads the generated schematic or uses the requested value. Before relying on a sweep, open one disposable variant in TINA and verify the changed values under Edit → Properties. Only open trusted files. Structural checks do not validate embedded models or external references.
 
@@ -138,6 +166,24 @@ The format is undocumented. Binary and parser checks cannot establish that TINA 
 Start offline with `tina_plan_batch`. Pass one of the following plans as the tool arguments. The planner validates **every run** before execution. It accepts 2–16 runs. The first run of each analysis type is the baseline for that type.
 
 ### Sweep schematic values
+
+For the shunt example, this plan varies the DC supply and load current amplitude. It creates four transient cases with the same time window. Each result is compared with the first case at 12 V and 0.5 A. You can include passive fields in the same grid.
+
+```json
+{
+  "plan": {
+    "source": "shunt.tsc",
+    "analysis": "transient",
+    "parameters": {"end_seconds": 0.002},
+    "component_axes": {
+      "Vs": {"unit": "V", "values": [12, 11]},
+      "ILOAD@amplitude": {"unit": "A", "values": [0.5, 0.25]}
+    }
+  }
+}
+```
+
+The planner checks every combination, including the edge time at each square wave frequency. Offline preparation creates copies only. Automatic simulation, export collection and baseline comparison require `tina_run_batch` in desktop mode.
 
 This example uses the same `filter.tsc` and keeps the AC analysis settings fixed. The first combination uses the original nominal values. The remaining three combinations are compared with it.
 

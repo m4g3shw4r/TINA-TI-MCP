@@ -1,4 +1,4 @@
-"""Copy-on-write support for observed TINA-TI OBSS passive component records."""
+"""Copy-on-write support for observed TINA-TI OBSS passive and independent source records."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -13,14 +13,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import files
 
-Unit = Literal["ohm", "F", "H"]
-_REFERENCE = r"^[A-Za-z][A-Za-z0-9_.+ -]{0,31}$"
+Unit = Literal["ohm", "F", "H", "V", "A", "Hz", "deg", "s"]
+_LABEL = r"[A-Za-z][A-Za-z0-9_.+:() -]{0,31}"
+_REFERENCE = rf"^{_LABEL}(?:@(?:offset|amplitude|frequency|phase|edge|width|delay))?$"
 Reference = Annotated[str, Field(pattern=_REFERENCE)]
-Value = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+Value = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
 
 class Setting(BaseModel):
-    """One positive SI value with an explicit unit to check against the record type."""
+    """One finite setting. Snapshot.check enforces the range for its specific field."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     unit: Unit
@@ -36,13 +37,24 @@ _RECORD = struct.Struct("<HHI")
 _NUMBER = struct.Struct("<d")
 # Record tag -> (unit, bytes from value start to record end before revision 66).
 _PASSIVES = {0x20A: ("ohm", 71), 0x20B: ("F", 81), 0x20C: ("H", 80)}
+_DC = {0x244: "V", 0x20F: "V", 0x20E: "A"}
+_GENERATORS = {0x211: "V", 0x210: "A"}
+# Signal Editor parameters after amplitude. General signals expose only their DC offset.
+_WAVES = {
+    1: (("width", "s"),),
+    2: (("delay", "s"),),
+    4: (("frequency", "Hz"), ("phase", "deg")),
+    5: (("frequency", "Hz"), ("edge", "s")),
+    6: (("frequency", "Hz"),),
+    7: (("frequency", "Hz"), ("phase", "deg")),
+}
 _REVISIONS = {53, 54, 55, 57, 66}
 _MAX_RECORDS = 100_000
 
 
 @dataclass(frozen=True)
 class Component:
-    """One verified top-level passive, including its byte offset in the source snapshot."""
+    """One editable numeric field and its byte offset in the source snapshot."""
 
     reference: str
     unit: str
@@ -50,15 +62,10 @@ class Component:
     offset: int
 
 
-def _passive(data: bytes, start: int, end: int, tag: int, revision: int) -> Component:
-    """Decode only records with matching length, pin count, ID and numeric field markers."""
-    unit, tail = _PASSIVES[tag]
-    if revision not in _REVISIONS:
-        raise ValueError(f"Unsupported passive record revision {revision}. Use a compatible TINA copy.")
-    # Revision 66 adds one trailing byte for capacitors and inductors.
-    offset = end - tail - int(revision == 66 and tag != 0x20A)
-    if offset < start + 92:
-        raise ValueError("Truncated passive component record.")
+def _header(data: bytes, start: int, end: int, revision: int) -> tuple[str, int]:
+    """Check the shared two-pin header and return its label and footprint position."""
+    if end < start + 92:
+        raise ValueError("Truncated component record.")
     # Four 16-bit coordinates, flags, then a length-prefixed NUL-terminated label.
     label_start = start + 10
     length = data[start + 9]
@@ -67,18 +74,79 @@ def _passive(data: bytes, start: int, end: int, tag: int, revision: int) -> Comp
     identity = terminator + 3 + len(pins)
     if (not 2 <= length <= 33 or data[terminator] != 0
             or data[terminator + 3:identity] != pins):
-        raise ValueError("Unsupported passive label or pin layout.")
+        raise ValueError("Unsupported component label or pin layout.")
     size = data[identity]
-    if (size not in (23, 25) or identity + size >= offset - 3 or data[identity + size] != 0
+    if (size not in (23, 25) or identity + size >= end - 3 or data[identity + size] != 0
             or not re.fullmatch(rb"(?:T_)?[0-9A-Fa-f]{8}[0-9]{14}", data[identity + 1:identity + size])):
-        raise ValueError("Unsupported passive identity field.")
+        raise ValueError("Unsupported component identity field.")
+    return data[label_start:terminator].decode("ascii").strip(), identity + size + 1
+
+
+def _passive(data: bytes, start: int, end: int, tag: int, revision: int) -> Component:
+    """Decode a passive with a known fixed-length trailer."""
+    unit, tail = _PASSIVES[tag]
+    if revision not in _REVISIONS:
+        raise ValueError(f"Unsupported passive record revision {revision}. Use a compatible TINA copy.")
+    # Revision 66 adds one trailing byte for capacitors and inductors.
+    offset = end - tail - int(revision == 66 and tag != 0x20A)
+    label, _ = _header(data, start, offset, revision)
     marker = b"\x01\0\x01" if revision == 66 else b"\0\0\x01"
     if data[offset - 3:offset] != marker or data[offset + 12] != 1:
         raise ValueError("Unrecognized component value layout.")
     value = _NUMBER.unpack_from(data, offset)[0]
     if not math.isfinite(value) or value < 0:
         raise ValueError("Invalid passive component value.")
-    return Component(data[label_start:terminator].decode("ascii").strip(), unit, value, offset)
+    return Component(label, unit, value, offset)
+
+
+def _check_value(reference: str, unit: str, value: float) -> None:
+    """Validate a source field read from disk or a requested setting in its listed unit."""
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite value for {reference}.")
+    if unit in ("ohm", "F", "H", "Hz") or reference.endswith("@width"):
+        if value <= 0:
+            raise ValueError(f"Expected a positive value for {reference}.")
+    elif unit == "s" and value < 0:
+        raise ValueError(f"Expected a nonnegative time for {reference}.")
+
+
+def _source(data: bytes, start: int, end: int, tag: int, revision: int) -> list[Component]:
+    """Locate source fields from both ends of a known record. Skip unfamiliar signal types."""
+    label, footprint = _header(data, start, end, revision)
+    if not re.fullmatch(_LABEL, label):
+        return []
+    # Length includes the footprint's NUL. Revision 66 adds two bytes before the value.
+    after = footprint + 1 + data[footprint]
+    offset = after + (54 if revision == 66 else 52)
+    marker = b"\x01\0" if revision == 66 else b"\0\0"
+    if (offset + 21 > end or not data[footprint] or data[after - 1] != 0
+            or data[offset - 3:offset - 1] != marker or data[offset - 1] > 1 or data[offset + 8] > 1
+            or data[end - 2:end] != b"\0\0" or data[end - 3] > 1 or data[end - 4] > 1):
+        raise ValueError(f"Unrecognized source layout for {label}.")
+    unit = _DC[tag] if tag in _DC else _GENERATORS[tag]
+    # Current sources include one extra byte before the internal resistance.
+    trailer = 14 if unit == "A" else 13
+    if unit == "A" and (data[end - 14] != 0 or data[end - 5] != 1):
+        raise ValueError(f"Unrecognized current source trailer for {label}.")
+    fields = [(label, unit, offset)]
+    expected = offset + 8 + trailer
+    if tag in _GENERATORS:
+        wave = data[offset + 9]
+        if wave not in _WAVES and wave != 3:
+            return []
+        fields = [(f"{label}@offset", unit, offset)]
+        parameters = () if wave == 3 else (("amplitude", unit), *_WAVES[wave])
+        # General signals have nine additional binary64 values with a different layout.
+        expected += 2 + (9 if wave == 3 else len(parameters)) * _NUMBER.size
+        for index, (name, field_unit) in enumerate(parameters):
+            fields.append((f"{label}@{name}", field_unit, offset + 10 + index * _NUMBER.size))
+    if expected != end:
+        raise ValueError(f"Unexpected source length for {label}.")
+    parts = [Component(key, field_unit, _NUMBER.unpack_from(data, pos)[0], pos)
+             for key, field_unit, pos in fields]
+    for part in parts:
+        _check_value(part.reference, part.unit, part.value)
+    return parts
 
 
 def inspect(data: bytes) -> dict[str, Component]:
@@ -103,8 +171,13 @@ def inspect(data: bytes) -> dict[str, Component]:
         if tag == 0xff:
             if revision or length or data[cursor:] not in (b"", b"\xff"):
                 raise ValueError("Unexpected TINA file trailer.")
-            if any(references[name.lower().encode("ascii")] != 1 for name in parts):
-                raise ValueError("Ambiguous component reference. Use a schematic with unique labels.")
+            for name in list(parts):
+                label = name.partition("@")[0].lower().encode("ascii")
+                if references[label] != 1:
+                    if parts[name].unit in ("ohm", "F", "H"):
+                        raise ValueError("Ambiguous component reference. Use a schematic with unique labels.")
+                    # Duplicate sources must never become editable or block unrelated passive edits.
+                    del parts[name]
             return parts
         if 0x200 < tag < 0x300 and length >= 12:
             size = data[start + 9]
@@ -113,9 +186,12 @@ def inspect(data: bytes) -> dict[str, Component]:
                 references[label] += 1
         if tag in _PASSIVES:
             part = _passive(data, start, cursor, tag, revision)
-            if not re.fullmatch(_REFERENCE, part.reference):
+            if not re.fullmatch(_LABEL, part.reference):
                 raise ValueError("Unsupported passive reference.")
             parts[part.reference] = part
+        elif (tag in _DC or tag in _GENERATORS) and revision in _REVISIONS:
+            for part in _source(data, start, cursor, tag, revision):
+                parts[part.reference] = part
     raise ValueError("Schematic exceeds the record limit.")
 
 
@@ -136,12 +212,20 @@ class Snapshot:
         return cls(source, data, inspect(data), hashlib.sha256(data).hexdigest())
 
     def check(self, changes: dict[str, Setting]) -> None:
-        """Require exact, uniquely identified component labels and matching SI units."""
+        """Check units and ranges against the complete set of proposed field values."""
         for reference, setting in changes.items():
             if reference not in self.parts:
-                raise ValueError(f"Unknown or unsupported passive {reference}. Check tina_list_components.")
+                raise ValueError(f"Unknown or unsupported field {reference}. Check tina_list_components.")
             if setting.unit != self.parts[reference].unit:
                 raise ValueError(f"Expected {self.parts[reference].unit} for {reference}.")
+            _check_value(reference, setting.unit, setting.value)
+            label, _, parameter = reference.partition("@")
+            edge, frequency = f"{label}@edge", f"{label}@frequency"
+            if parameter in ("frequency", "edge") and edge in self.parts:
+                seconds = changes.get(edge, self.parts[edge]).value
+                hz = changes.get(frequency, self.parts[frequency]).value
+                if seconds * hz > 0.5:
+                    raise ValueError(f"{edge} must fit within half a period.")
 
     def write(self, root: Path, filename: str, changes: dict[str, Setting]) -> dict:
         """Create a new verified schematic, preserving the source and every other byte."""

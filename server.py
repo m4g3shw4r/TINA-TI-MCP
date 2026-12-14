@@ -167,7 +167,7 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_list_components(filename: Name, offset: Offset = 0, limit: Limit = 25) -> dict[str, object]:
-        """Inspect supported top-level R, L and C records in a workspace .tsc file. Values are SI."""
+        """List editable RLC, DC voltage/current and generator fields with exact keys, values and units."""
         source = schematic.Snapshot.load(root, filename)
         records = list(source.parts.values())
         return {"filename": filename, "sha256": source.sha256, "total": len(records),
@@ -177,13 +177,13 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=CREATE)
     @_report_errors
     def tina_edit_components(source: Name, filename: Name, changes: schematic.Changes) -> dict[str, object]:
-        """Write a new .tsc with updated passive values. Supply exact reference keys and SI unit/value pairs."""
+        """Write a new .tsc with passive or source changes. Use listed keys like V1 or Vin@frequency and unit/value pairs."""
         return schematic.Snapshot.load(root, source).write(root, filename, changes)
 
     @server.tool(annotations=CREATE)
     @_report_errors
     def tina_prepare_component_sweep(plan: batch.ComponentSweep) -> dict[str, object]:
-        """Create a verified .tsc copy for each combination offline without starting TINA or simulating."""
+        """Create verified .tsc copies offline for a grid of passive and/or source fields without simulating."""
         cases, source = batch.prepare_variants(root, plan)
         report = batch.preview(cases, source)
         for case, run in zip(cases, report["runs"], strict=True):
