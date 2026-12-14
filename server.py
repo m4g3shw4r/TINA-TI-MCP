@@ -167,7 +167,7 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_list_components(filename: Name, offset: Offset = 0, limit: Limit = 25) -> dict[str, object]:
-        """List passive, source and embedded diode, transistor and op-amp model fields with exact keys and units."""
+        """List editable .tsc fields including vendor macros, or literal fields in a workspace .lib/.mod/.cir."""
         source = schematic.Snapshot.load(root, filename)
         records = list(source.parts.values())
         return {"filename": filename, "sha256": source.sha256, "total": len(records),
@@ -177,17 +177,18 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=CREATE)
     @_report_errors
     def tina_edit_components(source: Name, filename: Name, changes: schematic.Changes) -> dict[str, object]:
-        """Write a new .tsc with listed passive, source or model fields. Use keys like T1@BF with unit/value pairs."""
+        """Copy a .tsc/.lib/.mod/.cir with specified numeric edits. Use listed scoped references and units."""
         return schematic.Snapshot.load(root, source).write(root, filename, changes)
 
     @server.tool(annotations=CREATE)
     @_report_errors
     def tina_prepare_component_sweep(plan: batch.ComponentSweep) -> dict[str, object]:
-        """Create verified .tsc copies offline for a grid of passive, source or embedded model fields."""
+        """Prepare schematic or SPICE model variants offline. Optional target bindings also make runnable .tsc copies."""
         cases, source = batch.prepare_variants(root, plan)
         report = batch.preview(cases, source)
         for case, run in zip(cases, report["runs"], strict=True):
-            run["schematic"] = batch.write_variant(root, source, case)
+            key = "external_model" if source.external and not source.target else "schematic"
+            run[key] = batch.write_variant(root, source, case)
         return report
 
     @server.tool(annotations=READ)
@@ -224,9 +225,12 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
 
             Timeout applies per analysis. Stops at the first execution error. May close DC result
             tables it creates between runs. Component sweeps open new schematic copies in the editor.
+            External SPICE sweeps require target.filename and target.bindings to embedded fields.
             """
             with desktop_action():
                 cases, source = batch.prepare(root, plan)
+                if source and source.external and not source.target:
+                    raise ValueError("Bind external model axes to a .tsc target before simulation.")
                 return await simulation.run_batch(exe, root, editor_id, cases, timeout_seconds, offset, limit,
                                                   source=source)
 

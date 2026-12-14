@@ -1,4 +1,4 @@
-"""Read embedded, top-level TINA-TI model parameters and patch bounded SPICE literals."""
+"""Read embedded TINA-TI model parameters and patch bounded SPICE literals."""
 
 from collections import Counter
 from collections.abc import Iterable
@@ -14,6 +14,8 @@ _DIODE = {"IS": "A", "N": "1", "RS": "ohm", "BV": "V", "IBV": "A", "VJ": "V",
 _BJT = {"IS": "A", "BF": "1", "BR": "1", "NF": "1", "NR": "1", "VAF": "V", "VAR": "V",
         "IKF": "A", "IKR": "A", "RB": "ohm", "RC": "ohm", "RE": "ohm", "CJE": "F",
         "CJC": "F", "TF": "s", "TR": "s"}
+_MOS = {"VTO": "V", "KP": "A/V^2", "RS": "ohm", "RD": "ohm", "IS": "A"}
+_UNITS = {"D": _DIODE, "NPN": _BJT, "PNP": _BJT, "NMOS": _MOS, "PMOS": _MOS}
 # (record tag, descriptor) -> (SPICE model class, bytes after manufacturer, allowed keys).
 _CARDS = {
     (0x218, b"Standard"): (b"D", 36, _DIODE),
@@ -30,7 +32,7 @@ _BINARY = {
     (0x259, b"SPICE-BJT", 304, 48): {0: ("IS", "A")},
 }
 _SIGNED = {"VOS", "VTO"}
-_NONNEGATIVE = {"RS", "RB", "RC", "RE", "ROUT", "CJ", "CJO", "CJE", "CJC", "TT", "TF", "TR",
+_NONNEGATIVE = {"RS", "RD", "RB", "RC", "RE", "ROUT", "CJ", "CJO", "CJE", "CJC", "TT", "TF", "TR",
                 "IBV", "ISR"}
 _MAX_LINES = 64
 _HEADER = re.compile(rb"(?i)\s*\.model\s+([a-z0-9_.+-]+)\s+(d|npn|pnp)(?=[\s(]|$)\s*(\(?)")
@@ -45,8 +47,8 @@ class Literal:
     """Location and framing of one numeric token in the unchanged input snapshot."""
 
     size: int
-    line: int
-    record_length: int
+    line: int | None
+    lengths: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -59,10 +61,19 @@ class Component:
     offset: int
     model: str | None = None
     literal: Literal | None = None
+    kind: str | None = None
 
     def metadata(self) -> dict[str, str]:
         """Return public model identity for listings and change reports, if embedded."""
-        return {"model": self.model} if self.model is not None else {}
+        info = {"model": self.model} if self.model is not None else {}
+        if self.kind:
+            info["kind"] = self.kind
+        return info
+
+
+def model_unit(kind: str, key: str) -> str | None:
+    """Return a known device unit, or raw SPICE scale for untyped macro parameters."""
+    return "raw" if kind == "PARAM" else _UNITS.get(kind, {}).get(key)
 
 
 def validate(key: str, value: float) -> None:
@@ -78,7 +89,7 @@ def validate(key: str, value: float) -> None:
         raise ValueError(f"Expected a positive model value for {key}.")
 
 
-def _number(raw: bytes, unit: str) -> float:
+def number(raw: bytes, unit: str) -> float:
     """Convert a SPICE literal with an optional scale and matching unit to base units."""
     match = _NUMBER.fullmatch(raw)
     if not match:
@@ -86,7 +97,7 @@ def _number(raw: bytes, unit: str) -> float:
     mantissa, exponent, suffix = match.groups()
     suffix = suffix.lower()
     # F alone means femto in SPICE. PF, for example, means picofarads.
-    if suffix not in _SCALE and suffix.endswith(unit.lower().encode("ascii")):
+    if unit != "raw" and suffix not in _SCALE and suffix.endswith(unit.lower().encode("ascii")):
         suffix = suffix[:-len(unit)]
     if suffix not in _SCALE:
         raise ValueError("Unsupported SPICE scale or unit.")
@@ -149,10 +160,10 @@ def _card(data: bytes, pos: int, end: int, record_length: int, label: str, name:
                 return []
             seen.add(key)
             if key in units:
-                value = _number(token[2], units[key])
+                value = number(token[2], units[key])
                 validate(key, value)
                 parts.append(Component(f"{label}@{key}", units[key], value, line + 1 + token.start(2),
-                                       name, Literal(len(token[2]), line, record_length)))
+                                       name, Literal(len(token[2]), line, (record_length,)), kind.decode("ascii")))
     _, pos = _string(data, pos, end)
     if end - pos != trailer:
         raise ValueError("Unexpected embedded model trailer.")
@@ -194,6 +205,7 @@ def patches(data: bytes, edits: Iterable[tuple[Component, float]], limit: int) -
     result = {}
     lines = Counter()
     records = Counter()
+    total = len(data)
     for field, value in edits:
         span = field.literal
         if span is None:
@@ -203,15 +215,19 @@ def patches(data: bytes, edits: Iterable[tuple[Component, float]], limit: int) -
             continue
         raw = repr(value).removesuffix(".0").encode("ascii")
         result[field.offset] = (span.size, raw)
-        lines[span.line] += len(raw) - span.size
-        records[span.record_length] += len(raw) - span.size
+        delta = len(raw) - span.size
+        total += delta
+        if span.line is not None:
+            lines[span.line] += delta
+        for offset in span.lengths:
+            records[offset] += delta
     for line, delta in lines.items():
         size = data[line] + delta
         if size > 255:
             raise ValueError("Edited model line exceeds 254 characters. Use a shorter numeric value.")
         result[line] = (1, bytes([size]))
-    if len(data) + sum(records.values()) > limit:
-        raise ValueError("Edited schematic exceeds the file size limit.")
+    if total > limit:
+        raise ValueError("Edited file exceeds the size limit.")
     for offset, delta in records.items():
         size = struct.unpack_from("<I", data, offset)[0] + delta
         result[offset] = (4, struct.pack("<I", size))

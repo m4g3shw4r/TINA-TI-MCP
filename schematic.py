@@ -1,7 +1,7 @@
 """Copy-on-write support for observed TINA-TI OBSS components and embedded models."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import math
 from pathlib import Path
@@ -13,12 +13,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import files
 import model_fields
+import spice_fields
 from model_fields import Component
 
-Unit = Literal["ohm", "F", "H", "V", "A", "Hz", "deg", "s", "1", "V/s", "A/V^2"]
+Unit = Literal["ohm", "F", "H", "V", "A", "Hz", "deg", "s", "1", "V/s", "A/V^2", "raw"]
 _LABEL = r"[A-Za-z][A-Za-z0-9_.+:() -]{0,31}"
-_REFERENCE = rf"^{_LABEL}(?:@(?:offset|amplitude|frequency|phase|edge|width|delay|[A-Z]{{1,5}}))?$"
-Reference = Annotated[str, Field(pattern=_REFERENCE)]
+_REFERENCE = r"^[A-Za-z][A-Za-z0-9_.+:() $/-]*(?:@[A-Za-z_][A-Za-z0-9_]{0,47})?$"
+Reference = Annotated[str, Field(pattern=_REFERENCE, max_length=512)]
 Value = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
 
@@ -141,32 +142,59 @@ def _source(data: bytes, start: int, end: int, tag: int, revision: int) -> list[
     return parts
 
 
-def inspect(data: bytes) -> dict[str, Component]:
-    """Index supported top-level records by label. Reject malformed or ambiguous schematics."""
-    if not data.startswith(_MAGIC) or len(data) > files.SCHEMATIC_BYTES:
-        raise ValueError("Expected an OBSS TINA schematic up to 16 MiB.")
-    cursor = len(_MAGIC)
+def _macro(data: bytes, start: int, end: int, revision: int, depth: int) -> dict[str, Component]:
+    """Read a vendor text block or recursively index a length-prefixed OBSS subcircuit."""
+    if depth >= 4 or end - start < 92 or not 2 <= data[start + 9] <= 33:
+        return {}
+    pin_pos = start + 12 + data[start + 9]
+    pins = int.from_bytes(data[pin_pos:pin_pos + (1 if revision == 53 else 4)], "little")
+    if not 1 <= pins <= 128:
+        return {}
+    label, footprint = _header(data, start, end, revision, pins)
+    if not re.fullmatch(_LABEL, label):
+        return {}
+    nested = data.find(_MAGIC, footprint + 5, end)
+    if nested == -1:
+        return spice_fields.macro(data, footprint, end, pins, label + "/", (start - 4,))
+    size = struct.unpack_from("<I", data, nested - 4)[0]
+    if (data[nested - 5] or nested + size + 3 > end
+            or data[nested + size:nested + size + 3] != b"\0\xff\xff"):
+        return {}
+    children = _index(data, nested + len(_MAGIC), nested + size, depth + 1)
+    result = {}
+    for key, part in children.items():
+        span = part.literal
+        if span:
+            span = replace(span, lengths=(*span.lengths, nested - 4, start - 4))
+        path = f"{label}/{key}"
+        if len(path) <= 512:
+            result[path] = replace(part, reference=path, literal=span)
+    return result
+
+
+def _index(data: bytes, cursor: int, end: int, depth: int) -> dict[str, Component]:
+    """Index one circuit in absolute byte coordinates. Nested streams omit the description."""
     parts = {}
     references = Counter()
-    for index in range(_MAX_RECORDS):
+    for index in range(int(depth > 0), _MAX_RECORDS):
         start = cursor + _RECORD.size
-        if start > len(data):
+        if start > end:
             raise ValueError("Missing TINA record header or terminator.")
         tag, revision, length = _RECORD.unpack_from(data, cursor)
         cursor = start + length
-        if cursor > len(data):
+        if cursor > end:
             raise ValueError("Truncated TINA record.")
         if index == 0 and ((tag, revision) != (2, 0) or not data.startswith(_DESCRIPTION, start, cursor)):
             raise ValueError("Expected a TINA V1.10 circuit description.")
         if (index == 1 and (tag != 0x200 or revision not in (20, 21))) or (index > 1 and tag == 0x200):
             raise ValueError("Expected a single top-level circuit.")
         if tag == 0xff:
-            if revision or length or data[cursor:] not in (b"", b"\xff"):
+            if revision or length or data[cursor:end] not in (b"", b"\xff"):
                 raise ValueError("Unexpected TINA file trailer.")
             for name in list(parts):
-                label = name.partition("@")[0].lower().encode("ascii")
+                label = name.partition("/")[0].partition("@")[0].lower().encode("ascii")
                 if references[label] != 1:
-                    if "@" not in name and parts[name].unit in ("ohm", "F", "H"):
+                    if "/" not in name and "@" not in name and parts[name].unit in ("ohm", "F", "H"):
                         raise ValueError("Ambiguous component reference. Use a schematic with unique labels.")
                     # Omit ambiguous sources and models without blocking unrelated passive edits.
                     del parts[name]
@@ -176,7 +204,16 @@ def inspect(data: bytes) -> dict[str, Component]:
             if 2 <= size <= 33 and 10 + size <= length and data[start + 9 + size] == 0:
                 label = data[start + 10:start + 9 + size].strip().lower()
                 references[label] += 1
-        if tag in _PASSIVES:
+        if tag == 0x23A and revision in _REVISIONS:
+            try:
+                children = _macro(data, start, cursor, revision, depth)
+            except ValueError:
+                # An unsupported child circuit must never invalidate unrelated top-level edits.
+                continue
+            if len(parts) + len(children) > _MAX_RECORDS:
+                raise ValueError("Too many editable fields in nested circuits.")
+            parts.update(children)
+        elif tag in _PASSIVES:
             part = _passive(data, start, cursor, tag, revision)
             if not re.fullmatch(_LABEL, part.reference):
                 raise ValueError("Unsupported passive reference.")
@@ -192,21 +229,36 @@ def inspect(data: bytes) -> dict[str, Component]:
     raise ValueError("Schematic exceeds the record limit.")
 
 
+def inspect(data: bytes) -> dict[str, Component]:
+    """Return supported fields by scoped name, rejecting malformed or ambiguous schematics."""
+    if not data.startswith(_MAGIC) or len(data) > files.SCHEMATIC_BYTES:
+        raise ValueError("Expected an OBSS TINA schematic up to 16 MiB.")
+    return _index(data, len(_MAGIC), len(data), 0)
+
+
 @dataclass(frozen=True)
 class Snapshot:
-    """One bounded workspace source used unchanged for all variants of a sweep."""
+    """One pinned workspace input and optional schematic target for an external sweep."""
 
     source: str
     data: bytes
     parts: dict[str, Component]
     sha256: str
+    target: "Snapshot | None" = None
+
+    @property
+    def external(self) -> bool:
+        """Return whether this snapshot is a standalone SPICE file."""
+        return Path(self.source).suffix.lower() in files.NETLISTS
 
     @classmethod
     def load(cls, root: Path, source: str) -> "Snapshot":
-        """Read and validate a private workspace schematic or raise ValueError or OSError."""
-        path = files.workspace_file(root, source, files.SCHEMATICS)
-        data = files.read_file(path, files.SCHEMATIC_BYTES)
-        return cls(source, data, inspect(data), hashlib.sha256(data).hexdigest())
+        """Read and validate a workspace schematic or SPICE file or raise ValueError or OSError."""
+        path = files.workspace_file(root, source, files.SCHEMATICS | files.NETLISTS)
+        external = path.suffix.lower() in files.NETLISTS
+        data = files.read_file(path, files.NETLIST_BYTES if external else files.SCHEMATIC_BYTES)
+        parts = spice_fields.external(data) if external else inspect(data)
+        return cls(source, data, parts, hashlib.sha256(data).hexdigest())
 
     def check(self, changes: dict[str, Setting]) -> dict[int, tuple[int, bytes]]:
         """Validate all changes and return bounded binary and text patches or raise ValueError."""
@@ -216,6 +268,8 @@ class Snapshot:
             if setting.unit != self.parts[reference].unit:
                 raise ValueError(f"Expected {self.parts[reference].unit} for {reference}.")
             label, _, parameter = reference.partition("@")
+            if self.parts[reference].kind == "PARAM":
+                continue
             if self.parts[reference].model is not None:
                 model_fields.validate(parameter, setting.value)
                 continue
@@ -227,11 +281,10 @@ class Snapshot:
                 if seconds * hz > 0.5:
                     raise ValueError(f"{edge} must fit within half a period.")
         edits = ((self.parts[key], change.value) for key, change in changes.items())
-        return model_fields.patches(self.data, edits, files.SCHEMATIC_BYTES)
+        return model_fields.patches(self.data, edits, files.NETLIST_BYTES if self.external else files.SCHEMATIC_BYTES)
 
-    def write(self, root: Path, filename: str, changes: dict[str, Setting]) -> dict:
-        """Create a new verified schematic, preserving the source and every other byte."""
-        target = files.workspace_file(root, filename, files.SCHEMATICS)
+    def render(self, changes: dict[str, Setting]) -> bytes:
+        """Build and reparse one complete variant in memory or raise ValueError."""
         patches = self.check(changes)
         output = bytearray()
         cursor = 0
@@ -241,13 +294,20 @@ class Snapshot:
             cursor = pos + size
         output.extend(self.data[cursor:])
         data = bytes(output)
-        checked = inspect(data)
+        checked = spice_fields.external(data) if self.external else inspect(data)
         if checked.keys() != self.parts.keys():
-            raise ValueError("Edited schematic has a different set of fields.")
+            raise ValueError("Edited file has a different set of fields.")
         for name, part in self.parts.items():
             expected = changes[name].value if name in changes else part.value
-            if (checked[name].value, checked[name].unit, checked[name].model) != (expected, part.unit, part.model):
-                raise ValueError("Schematic verification failed before writing.")
+            actual = checked[name]
+            if (actual.value, actual.unit, actual.metadata()) != (expected, part.unit, part.metadata()):
+                raise ValueError(f"Verification failed for {name} before writing.")
+        return data
+
+    def write(self, root: Path, filename: str, changes: dict[str, Setting]) -> dict:
+        """Publish a new verified model or schematic without modifying the source."""
+        target = files.workspace_file(root, filename, {Path(self.source).suffix.lower()})
+        data = self.render(changes)
         info = files.create_file(target, data)
         return {**info, "filename": filename, "sha256": hashlib.sha256(data).hexdigest(),
                 "source": self.source, "source_sha256": self.sha256, "changes": {

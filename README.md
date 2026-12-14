@@ -2,7 +2,7 @@
 
 This local [MCP](https://py.sdk.modelcontextprotocol.io/) server helps prepare circuits and read numeric simulation exports. It uses stdio. The client starts it on demand and closes it on disconnect. It never launches TINA, contacts hardware, opens network ports, or edits an existing circuit.
 
-**Default mode is offline.** It can inspect and edit passives, independent sources and selected embedded diode, transistor and op-amp models in new schematic copies. It can also prepare sweeps and validate analysis parameters. Experimental desktop mode can open generated variants in an existing TINA-TI 9 editor, run analyses and compare their exports. Live TINA compatibility remains unverified.
+**Default mode is offline.** It can inspect and edit passives, sources, selected device models, nested vendor macros and standalone SPICE files in new copies. It can also prepare sweeps and validate analysis parameters. Experimental desktop mode can open generated variants in an existing TINA-TI 9 editor, run analyses and compare their exports. Live TINA compatibility remains unverified.
 
 ## Connect
 
@@ -37,7 +37,7 @@ Open the copy yourself in TINA-TI. Select an analysis and export a numeric trace
 | `tina_list_files` | Set `source` to `workspace` or `examples`. Optional `query` filters by substring. Returns names and total matches. |
 | `tina_copy_example` | Use an exact listed `example` and a fresh `filename` ending in .tsc. Copies up to 16 MiB. |
 | `tina_list_components` | Lists editable fields by `filename` with units, values and a source checksum. Each embedded model field includes its `model` name. Use `offset` and `limit` to see all fields. |
-| `tina_edit_components` | Applies 1–32 reference and value changes to a new .tsc copy. |
+| `tina_edit_components` | Applies 1–32 numeric edits to a new .tsc, .lib, .mod or .cir copy with the same extension. |
 | `tina_prepare_component_sweep` | Creates a workspace copy for each component combination without opening the editor. |
 | `tina_create_netlist` | Provide a new .cir `filename` and ASCII SPICE `text` with title, circuit body and final .END. Maximum 64 KiB after CRLF conversion. |
 | `tina_read_netlist` | Reads UTF-8 or ASCII .cir, .lib or .mod text up to 64 KiB by `filename`. |
@@ -159,7 +159,7 @@ For a mixed edit, copy `Current Measurement/Shunt Amplifier 12V_2.TSC` to `shunt
 
 ### Diode, transistor and op-amp models
 
-Call `tina_list_components` first. Use the exact `reference` and `unit` it returns. For example, `T4@BF` selects the forward gain on T4. The `model` field identifies the embedded model. Edits target only the selected top-level record in a new copy. The server never writes a shared library or changes the model type.
+Call `tina_list_components` first. Use the exact `reference` and `unit` it returns. For example, `T4@BF` selects the forward gain on T4. The `model` field identifies the embedded model. Edits target the selected record in a new copy. The server never writes a shared library or changes the model type.
 
 | Embedded model | Supported keys and units |
 |---|---|
@@ -184,15 +184,68 @@ For example, use `tina_copy_example` to copy `Smps/General/Basic Buck Converter.
 }
 ```
 
-Only existing numeric assignments on a single embedded `.MODEL` card can be changed. The parser accepts up to 64 lines, each with at most 254 text bytes. It reads SPICE engineering suffixes, including `M` for milli and `MEG` for mega. It writes plain numbers, updates the line and record lengths and rereads the complete copy. Expressions, duplicate keys, external library references, nested vendor macros and unsupported binary layouts are excluded. An absent key cannot be added through an edit.
+Individual device records can carry a single embedded `.MODEL` card of up to 64 lines, each with at most 254 text bytes. The reader handles SPICE engineering suffixes, including `M` for milli and `MEG` for mega. Edits write plain numbers, update the line and enclosing record lengths and reread the complete copy. An absent key cannot be added through an edit.
 
 **Format limits.** This experimental reader uses layouts observed in the installed TINA-TI 9 examples. It supports single-circuit OBSS V1.10 files with record revisions 53, 54, 55, 57 and 66. Binary fields use little-endian binary64 values. The reader checks framing, label, pin count, identity, field markers and resulting values. Ambiguous passive references, unknown passive revisions and malformed recognized layouts stop the operation. Duplicate source or model labels, unsupported source revisions and unfamiliar waveforms are omitted. General waveforms expose only the DC offset. Controlled sources, source internal resistance, connectivity, tolerances and drawing geometry are outside the editor's scope.
 
 The format is undocumented. Binary and parser checks cannot establish that TINA loads the generated schematic or uses the requested value. Before relying on a sweep, open one disposable variant in TINA and verify the changed values under Edit → Properties. Only open trusted files. Structural checks do not validate embedded models or external references.
 
+### External SPICE files and nested vendor macros
+
+Use trusted, self-contained copies in the workspace. Call `tina_list_components` on the external `.lib`, `.mod` or `.cir` file or on the `.tsc` containing a macro. Use the returned keys exactly. A slash indicates a scope inside the file. It never selects another file.
+
+| Example reference | What changes |
+|---|---|
+| `MODEL:Q1@BF` | A top-level bipolar model in a standalone file |
+| `GLOBAL@TEMPREF` | A top-level `.PARAM` declaration |
+| `SUB:AMP@GAIN` | A subcircuit default or local parameter |
+| `U1/SUB:AMP/INST:XU5@VMAXIO` | An explicit override on XU5 inside U1's AMP definition |
+| `U1/SUB:TL431/MODEL:DMOD1@RS` | A diode model inside a vendor SPICE definition |
+| `D1/D1@IS` | A diode inside a nested OBSS schematic |
+
+Editing a definition can affect every instance that uses it. An explicit override changes the selected call. The server does not evaluate expressions or infer which default a circuit uses. The `raw` unit means an untyped SPICE parameter in its own scale. For example, `-2m` is returned as `-0.002`. The device model units above also apply to SPICE cards. NMOS and PMOS cards support `VTO`, `KP`, `RS`, `RD` and `IS` where present.
+
+For example, copy `RTD Simulator/RTD3.TSC` to `rtd.tsc` using `tina_copy_example`. Verify its parameter listing and pass the following arguments to `tina_edit_components`.
+
+```json
+{
+  "source": "rtd.tsc",
+  "filename": "rtd-edited.tsc",
+  "changes": {"U1/SUB:RTD3@RNOM": {"unit": "raw", "value": 110}}
+}
+```
+
+Standalone files are limited to 64 KiB, 8,192 lines and 4,096 bytes per line. Each SPICE block supports up to 2,048 editable fields and four nested subcircuits. The schematic reader descends through up to four nested vendor records. Only numeric literals are editable. Unsupported macros stay opaque. Use a self-contained file without includes, external library directives, controls, encrypted content or conditional sections. Stored paths are never followed. The reader preserves unrelated bytes and does not execute the text. These checks cannot establish that a third-party model is safe to simulate.
+
 ## Batch runs and parameter sweeps
 
 Start offline with `tina_plan_batch`. Pass one of the following plans as the tool arguments. The planner validates **every run** before execution. It accepts 2–16 runs. The first run of each analysis type is the baseline for that type.
+
+### Sweep an external model with a schematic
+
+An external file can differ from the copy stored in TINA. To run a sweep, explicitly map each external axis to a matching embedded field. For example, use a workspace copy of the installed `SPICELIB/LM4782.LIB` and a copy of `TI Test Circuits/LM4782.TSC` named `amp.tsc`. List both files first because vendor versions vary.
+
+```json
+{
+  "plan": {
+    "source": "LM4782.LIB",
+    "analysis": "transient",
+    "component_axes": {
+      "SUB:AMP/INST:XU5@VMAXIO": {"unit": "raw", "values": [1.8, 2.125]}
+    },
+    "target": {
+      "filename": "amp.tsc",
+      "bindings": {"SUB:AMP/INST:XU5@VMAXIO": "U1/SUB:AMP/INST:XU5@VMAXIO"}
+    }
+  }
+}
+```
+
+1. `tina_plan_batch` checks all values and bindings before writing. Each axis needs a distinct target with matching parameter, model name, kind and unit.
+2. `tina_prepare_component_sweep` produces a fresh model and schematic per case. Omit `target` to produce only external files offline. For a macro-only sweep use the schematic as `source` and the listed schematic keys as axes.
+3. In desktop mode, `tina_run_batch` takes the plan and a verified `editor_id`. It opens each generated schematic, exports results and compares compatible metrics to the first case. Each run links both copies, changes and checksums under `schematic` and `schematic.external_model`.
+
+The binding transfers only the selected numeric values. Other circuit and model content comes from the target schematic. It never redirects TINA's library search path. A standalone library has no runnable circuit and requires a bound target for automatic simulation. File creation is atomic per file. A later write failure can leave a completed copy in the workspace.
 
 ### Sweep schematic values
 

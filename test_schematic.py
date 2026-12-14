@@ -76,6 +76,26 @@ def opamp(offset):
     return model_record("OP1", 0x256, 5, b"Standard", b"\0\x01\xa0\0" + values + bytes(20))
 
 
+def vendor_macro(label="U1", gain=b"100"):
+    """Frame a two-pin vendor subcircuit with an unrelated sibling and a local model."""
+    lines = [b".SUBCKT STAGE A B PARAMS: GAIN=" + gain, b".param OFF=-2m",
+             b".model Inner D(IS=1p RS=1)", b".ends STAGE",
+             b".subckt OTHER 1 2", b".param gain=777", b".ends OTHER"]
+    payload = struct.pack("<BBI", 0, 1, len(lines))
+    for line in lines:
+        payload += bytes([len(line) + 1]) + line + bytes(5)
+    payload += b"\0\x01\0\x01\x02\0\0\0" + bytes(50)
+    return model_record(label, 0x23A, 2, b"macro", payload)
+
+
+def nested_macro(label, *children):
+    """Wrap child records in an embedded length-prefixed circuit."""
+    inner = (b"OBSS\x1a\x01" + bytes(5) + record(512, 21, b"fixture")
+             + b"".join(children) + record(255, 0, b""))
+    body = b"\0" + struct.pack("<I", len(inner)) + inner + b"\0\xff\xff" + bytes(40)
+    return model_record(label, 0x23A, 2, b"macro", body)
+
+
 def circuit(*records):
     """Keep an unrelated opaque record in every fixture to check preservation."""
     return (b"OBSS\x1a\x01" + bytes(5) + record(2, 0, b"\x14Circuit Description\0\x06V1.10\0")
@@ -86,6 +106,10 @@ def circuit(*records):
 SOURCE = circuit(passive(), passive("C1", 523, 1e-9), passive("L1", 524, 2e-3))
 SWEEP = {"source": "input.tsc", "analysis": "transient", "parameters": {"end_seconds": 0.002},
          "component_axes": {"R1": {"unit": "ohm", "values": [1000, 2200]}}}
+LIBRARY = b"* library\r\n.subckt Stage A B\r\n.param Gain=100\r\n.ends Stage\r\n"
+LIB_SWEEP = {**SWEEP, "source": "demo.lib",
+             "component_axes": {"SUB:STAGE@GAIN": {"unit": "raw", "values": [100, 50, 200]}}}
+TARGET = {"filename": "input.tsc", "bindings": {"SUB:STAGE@GAIN": "U1/SUB:STAGE@GAIN"}}
 
 
 class SchematicFiles(unittest.IsolatedAsyncioTestCase):
@@ -142,6 +166,85 @@ class SchematicFiles(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ToolError, "R9"):
             await self.call("tina_prepare_component_sweep", plan=plan)
         self.assertEqual(list(self.root.iterdir()), [self.source])
+
+    async def test_edit_external_preserves_scopes_comments_crlf_and_bom(self):
+        source = (b"\xef\xbb\xbf* demo\r\n.subckt outer 1 2\r\n.param offset=-5m ; untouched\r\n"
+                  b".subckt IN 1 2 PARAMS: Gain=10\r\n.model Q1 PNP (IS=2p\r\n+ BF=125)\r\n"
+                  b".ends IN\r\n.ends outer\r\n.model Q1 NPN BF=80\r\n")
+        path = self.root / "external.mod"
+        path.write_bytes(source)
+        listing = await self.call("tina_list_components", filename=path.name)
+        fields = {item["reference"]: item for item in listing["components"]}
+        self.assertEqual(fields["SUB:OUTER@OFFSET"]["value"], -0.005)
+        self.assertEqual(fields["SUB:OUTER/SUB:IN@GAIN"]["unit"], "raw")
+        changes = {"SUB:OUTER/SUB:IN/MODEL:Q1@BF": {"unit": "1", "value": 2000},
+                   "SUB:OUTER@OFFSET": {"unit": "raw", "value": -0.01}}
+        await self.call("tina_edit_components", source=path.name, filename="edit.mod", changes=changes)
+        expected = source.replace(b"125", b"2000").replace(b"-5m", b"-0.01")
+        self.assertEqual((self.root / "edit.mod").read_bytes(), expected)
+        self.assertEqual(path.read_bytes(), source)
+
+    async def test_external_sweep_offline_without_target_creates_models_only(self):
+        (self.root / "demo.lib").write_bytes(LIBRARY)
+        report = await self.call("tina_prepare_component_sweep", plan=LIB_SWEEP)
+        outputs = [Path(run["external_model"]["path"]) for run in report["runs"]]
+        self.assertEqual([path.read_bytes() for path in outputs],
+                         [LIBRARY.replace(b"100", value) for value in (b"100", b"50", b"200")])
+        self.assertEqual(list(self.root.glob("*.tsc")), [self.source])
+
+    async def test_subcircuit_defaults_and_instance_overrides_have_distinct_paths(self):
+        source = (b".subckt Amp 1 2\n+ PARAMS: gain=2\n.ends Amp\n"
+                  b".subckt Main A B\nX1 A B Amp\n+ PARAMS: GAIN=3\n"
+                  b"X2 B A Amp PARAMS: GAIN=4\n.ends Main\n")
+        (self.root / "amp.lib").write_bytes(source)
+        result = await self.call("tina_list_components", filename="amp.lib")
+        self.assertEqual({x["reference"]: x["value"] for x in result["components"]},
+                         {"SUB:AMP@GAIN": 2, "SUB:MAIN/INST:X1@GAIN": 3, "SUB:MAIN/INST:X2@GAIN": 4})
+        await self.call("tina_edit_components", source="amp.lib", filename="new.lib",
+                        changes={"SUB:MAIN/INST:X1@GAIN": {"unit": "raw", "value": -10}})
+        self.assertEqual((self.root / "new.lib").read_bytes(), source.replace(b"GAIN=3", b"GAIN=-10"))
+
+    async def test_invalid_external_inputs_fail_without_writes(self):
+        path = self.root / "demo.lib"
+        for raw in [b".include other.lib", b".control\nshell xyz", LIBRARY + LIBRARY,
+                    b".param X=10 x=3", b".param X=1\n.param x={2*y}", b".subckt A 1 2\n.param a=10", b".lib section",
+                    b".subckt A 1 2\n" * 5, b".param a=3\0", b".model T NPN BF=1" + bytes(65536)]:
+            path.write_bytes(raw)
+            with self.subTest(data=raw[:24]), self.assertRaises(ToolError):
+                await self.call("tina_list_components", filename=path.name)
+        path.write_bytes(b".param x={y*2}\n.model D1 D (IS=1p+5)\n* .param Z=1\n")
+        result = await self.call("tina_list_components", filename=path.name)
+        self.assertEqual(result["components"], [])
+        self.assertEqual(set(self.root.iterdir()), {path, self.source})
+
+    async def test_bindings_require_matching_scope_and_parameter_before_writing(self):
+        (self.root / "demo.lib").write_bytes(LIBRARY)
+        self.source.write_bytes(circuit(vendor_macro()))
+        for dest in ("U1/SUB:OTHER@GAIN", "U1/SUB:STAGE@OFF", "U9/SUB:STAGE@GAIN"):
+            target = {**TARGET, "bindings": {"SUB:STAGE@GAIN": dest}}
+            with self.subTest(dest=dest), self.assertRaisesRegex(ToolError, "Binding"):
+                await self.call("tina_prepare_component_sweep", plan={**LIB_SWEEP, "target": target})
+        self.assertEqual(len(list(self.root.iterdir())), 2)
+
+    async def test_deep_macro_edit_reframes_every_parent_and_ignores_siblings(self):
+        def design(gain, resistance):
+            inner = nested_macro("Box", vendor_macro(gain=gain), passive(value=resistance))
+            return circuit(nested_macro("Top", inner), vendor_macro(), passive())
+
+        original = design(b"100", 1000)
+        self.source.write_bytes(original)
+        changes = {"Top/Box/U1/SUB:STAGE@GAIN": {"unit": "raw", "value": -1.25},
+                   "Top/Box/R1": {"unit": "ohm", "value": 470}}
+        await self.call("tina_edit_components", source=self.source.name, filename="output.tsc", changes=changes)
+        self.assertEqual((self.root / "output.tsc").read_bytes(), design(b"-1.25", 470))
+        self.assertEqual(self.source.read_bytes(), original)
+
+    def test_duplicate_macro_instances_and_bad_lengths_are_opaque(self):
+        macro = vendor_macro()
+        broken = macro.replace(b"\x00\x01\x07\x00\x00\x00", b"\x00\x01\x06\x00\x00\x00")
+        for records in [(macro, vendor_macro(label="u1")), (broken,),
+                        (nested_macro("Box", macro, macro),)]:
+            self.assertEqual(list(schematic.inspect(circuit(*records, passive()))), ["R1"])
 
     async def test_model_edits_resize_multiple_lines_and_preserve_following_fields(self):
         def design(current, resistance, capacitance, gain, offset, load):
@@ -366,6 +469,31 @@ class ComponentRuns(BatchFixture):
         if hwnd == self.ok and self.field == "T1@BF":
             # Synthetic collector current at 1 mA base drive.
             self.samples = f"Time\tA\n0\t0\n0.002\t{self.opened[-1] / 1000}\n".encode()
+        if hwnd == self.ok and self.field == "U1/SUB:STAGE@GAIN":
+            self.samples = f"Time\tV\n0\t0\n0.002\t{self.opened[-1]}\n".encode()
+
+    async def test_unbound_library_never_opens_or_simulates(self):
+        (self.root / "demo.lib").write_bytes(LIBRARY)
+        with self.assertRaisesRegex(ToolError, "Bind external"):
+            await self.execute(LIB_SWEEP)
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.count, 0)
+        self.assertEqual(len(list(self.root.iterdir())), 2)
+
+    async def test_bound_library_compares_results_from_actual_macro_variants(self):
+        self.field = "U1/SUB:STAGE@GAIN"
+        (self.root / "demo.lib").write_bytes(LIBRARY)
+        (self.root / "input.tsc").write_bytes(circuit(vendor_macro()))
+        report = await self.execute({**LIB_SWEEP, "target": TARGET})
+        self.assertEqual(report["status"], "completed", report.get("failure"))
+        self.assertEqual(self.opened, [100, 50, 200])
+        self.assertEqual([r["metrics"][0]["delta_max"] for r in report["runs"]], [0, -50, 100])
+        for value, run in zip(self.opened, report["runs"], strict=True):
+            variant = run["schematic"]
+            external = variant["external_model"]
+            self.assertEqual(variant["changes"][self.field]["value"], value)
+            self.assertEqual(Path(external["path"]).read_bytes(), LIBRARY.replace(b"100", str(int(value)).encode()))
+            self.assertEqual(external["source_sha256"], hashlib.sha256(LIBRARY).hexdigest())
 
     async def test_model_sweep_collects_and_compares_each_opened_variant(self):
         self.field = "T1@BF"

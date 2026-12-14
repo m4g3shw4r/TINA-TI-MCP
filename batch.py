@@ -1,5 +1,6 @@
 """Bounded batch planning and comparison for TINA analysis exports."""
 
+from dataclasses import replace
 import hashlib
 from itertools import product
 import math
@@ -62,23 +63,50 @@ class ComponentAxis(BaseModel):
     values: list[schematic.Value] = Field(min_length=1, max_length=MAX_RUNS)
 
 
+class ModelTarget(BaseModel):
+    """Explicit external-key to embedded-key bindings for a trusted workspace schematic."""
+
+    model_config = _OPTIONS
+    filename: Annotated[str, Field(min_length=1, max_length=180)]
+    bindings: dict[schematic.Reference, schematic.Reference] = Field(min_length=1, max_length=8)
+
+
 class ComponentSweep(BaseModel):
-    """One source schematic and analysis with a Cartesian grid of component settings."""
+    """Sweep a schematic or standalone SPICE input. Bind SPICE axes to a .tsc for simulation."""
 
     model_config = _OPTIONS
     source: Annotated[str, Field(min_length=1, max_length=180)]
     analysis: Analysis
     parameters: Parameters | None = None
     component_axes: dict[schematic.Reference, ComponentAxis] = Field(min_length=1, max_length=8)
+    target: ModelTarget | None = None
 
 
 class Variant(Case):
-    """One planned run with verified component values in an independent schematic."""
+    """One planned copy and its optional embedded parameter changes."""
 
     components: schematic.Changes
+    target_changes: schematic.Changes | None = None
 
 
 Plan = Batch | Sweep | ComponentSweep
+
+
+def _bind(root: Path, source: schematic.Snapshot, target: ModelTarget, keys: list[str]) -> schematic.Snapshot:
+    """Require one unique, matching embedded destination for every external sweep axis."""
+    if not source.external or Path(target.filename).suffix.lower() not in files.SCHEMATICS:
+        raise ValueError("A model target requires an external SPICE source and a .tsc target.")
+    if sorted(target.bindings) != keys or len(set(target.bindings.values())) != len(keys):
+        raise ValueError("Bind every model axis to a distinct schematic field.")
+    destination = schematic.Snapshot.load(root, target.filename)
+    for key, name in target.bindings.items():
+        src, dst = source.parts.get(key), destination.parts.get(name)
+        if (not src or not dst or not src.model or not dst.model or not src.kind
+                or (src.kind, src.model.upper(), src.unit) != (dst.kind, dst.model.upper(), dst.unit)
+                or key.partition("@")[2] != name.partition("@")[2]
+                or (src.kind == "PARAM" and not name.endswith("/" + key))):
+            raise ValueError(f"Binding {key} to {name} requires matching model, parameter and unit.")
+    return replace(source, target=destination)
 
 
 def prepare_variants(root: Path, plan: ComponentSweep) -> tuple[list[Variant], schematic.Snapshot]:
@@ -90,13 +118,22 @@ def prepare_variants(root: Path, plan: ComponentSweep) -> tuple[list[Variant], s
     if plan.parameters is not None:
         validate(plan.analysis, plan.parameters)
     snapshot = schematic.Snapshot.load(root, plan.source)
+    if plan.target:
+        snapshot = _bind(root, snapshot, plan.target, keys)
     cases = []
     for index, values in enumerate(product(*(axis.values for axis in axes)), 1):
         changes = {key: schematic.Setting(unit=axis.unit, value=value)
                    for key, axis, value in zip(keys, axes, values, strict=True)}
-        snapshot.check(changes)
+        target_changes = None
+        if snapshot.external:
+            snapshot.render(changes)
+        else:
+            snapshot.check(changes)
+        if snapshot.target and plan.target:
+            target_changes = {plan.target.bindings[key]: setting for key, setting in changes.items()}
+            snapshot.target.check(target_changes)
         cases.append(Variant(name=f"run-{index:02d}", analysis=plan.analysis,
-                             parameters=plan.parameters, components=changes))
+                             parameters=plan.parameters, components=changes, target_changes=target_changes))
     return cases, snapshot
 
 
@@ -110,8 +147,12 @@ def prepare(root: Path, plan: Plan) -> tuple[list[Case], schematic.Snapshot | No
 
 def write_variant(root: Path, snapshot: schematic.Snapshot, case: Variant) -> dict:
     """Write a uniquely named copy so an open document never shares its basename."""
-    filename = f"tina-{secrets.token_hex(8)}-{case.name}.tsc"
-    return snapshot.write(root, filename, case.components)
+    stem = f"tina-{secrets.token_hex(8)}-{case.name}"
+    variant = snapshot.write(root, stem + Path(snapshot.source).suffix.lower(), case.components)
+    if snapshot.target and case.target_changes:
+        schematic_copy = snapshot.target.write(root, stem + ".tsc", case.target_changes)
+        return {**schematic_copy, "external_model": variant}
+    return variant
 
 
 def _expand(sweep: Sweep) -> list[Case]:
@@ -150,6 +191,8 @@ def preview(cases: list[Case] | list[Variant], snapshot: schematic.Snapshot | No
     """Describe a validated batch with explicit baselines and normalized parameters."""
     first = {}
     source = {"source": snapshot.source, "source_sha256": snapshot.sha256} if snapshot else {}
+    if snapshot and snapshot.target:
+        source.update(target=snapshot.target.source, target_sha256=snapshot.target.sha256)
     return {**source, "run_count": len(cases), "runs": [
         {**case.model_dump(mode="json", exclude_none=True),
          "baseline": first.setdefault(case.analysis, case.name)} for case in cases
