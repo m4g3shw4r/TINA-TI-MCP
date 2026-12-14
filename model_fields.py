@@ -62,12 +62,16 @@ class Component:
     model: str | None = None
     literal: Literal | None = None
     kind: str | None = None
+    expression: str | None = None
+    dependencies: tuple[str, ...] = ()
 
-    def metadata(self) -> dict[str, str]:
+    def metadata(self) -> dict[str, object]:
         """Return public model identity for listings and change reports, if embedded."""
-        info = {"model": self.model} if self.model is not None else {}
+        info: dict[str, object] = {"model": self.model} if self.model is not None else {}
         if self.kind:
             info["kind"] = self.kind
+        if self.expression is not None:
+            info.update(expression=self.expression, dependencies=list(self.dependencies))
         return info
 
 
@@ -200,7 +204,7 @@ def read(data: bytes, start: int, end: int, footprint: int, tag: int, revision: 
     return parts
 
 
-def patches(data: bytes, edits: Iterable[tuple[Component, float]], limit: int) -> dict[int, tuple[int, bytes]]:
+def patches(data: bytes, edits: Iterable[tuple[Component, float | str]], limit: int) -> dict[int, tuple[int, bytes]]:
     """Plan replacements in original coordinates. Reject line and file overflow before any write."""
     result = {}
     lines = Counter()
@@ -209,11 +213,14 @@ def patches(data: bytes, edits: Iterable[tuple[Component, float]], limit: int) -
     for field, value in edits:
         span = field.literal
         if span is None:
+            if isinstance(value, str):
+                raise ValueError("Only text SPICE assignments accept expressions.")
             result[field.offset] = (8, struct.pack("<d", value))
             continue
-        if value == field.value:
+        if value == field.value and field.expression is None:
             continue
-        raw = repr(value).removesuffix(".0").encode("ascii")
+        text = "{" + value + "}" if isinstance(value, str) else repr(value).removesuffix(".0")
+        raw = text.encode("ascii")
         result[field.offset] = (span.size, raw)
         delta = len(raw) - span.size
         total += delta

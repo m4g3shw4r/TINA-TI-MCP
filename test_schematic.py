@@ -110,6 +110,17 @@ LIBRARY = b"* library\r\n.subckt Stage A B\r\n.param Gain=100\r\n.ends Stage\r\n
 LIB_SWEEP = {**SWEEP, "source": "demo.lib",
              "component_axes": {"SUB:STAGE@GAIN": {"unit": "raw", "values": [100, 50, 200]}}}
 TARGET = {"filename": "input.tsc", "bindings": {"SUB:STAGE@GAIN": "U1/SUB:STAGE@GAIN"}}
+DERIVED_SWEEP = {**SWEEP, "source": "stage.lib", "target": TARGET,
+                 "component_axes": {"GLOBAL@RF": {"unit": "raw", "values": [1000, 2000, 500]}}}
+
+
+def include_chain(root):
+    """Create a library whose embedded gain depends on a parameter two includes away."""
+    (root / "stage.lib").write_bytes(b'.include "gain stage.inc" ; origin\r\n')
+    (root / "gain stage.inc").write_bytes(
+        b".INC 'values.mod'\n.subckt STAGE A B\n.param gain={RF / Rin}\n.ends STAGE")
+    (root / "values.mod").write_bytes(b"\xef\xbb\xbf.param RF=1k Rin=10")
+    (root / "input.tsc").write_bytes(circuit(vendor_macro()))
 
 
 class SchematicFiles(unittest.IsolatedAsyncioTestCase):
@@ -191,6 +202,91 @@ class SchematicFiles(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([path.read_bytes() for path in outputs],
                          [LIBRARY.replace(b"100", value) for value in (b"100", b"50", b"200")])
         self.assertEqual(list(self.root.glob("*.tsc")), [self.source])
+
+    async def test_include_chain_edit_inlines_copies_and_recalculates_dependencies(self):
+        include_chain(self.root)
+        originals = {p: p.read_bytes() for p in self.root.iterdir()}
+        listing = await self.call("tina_list_components", filename="stage.lib")
+        gain = next(x for x in listing["components"] if x["reference"] == "SUB:STAGE@GAIN")
+        self.assertEqual(gain["value"], 100)
+        self.assertEqual(gain["dependencies"], ["GLOBAL@RF", "GLOBAL@RIN"])
+        self.assertEqual(listing["includes"]["values.mod"], hashlib.sha256(originals[self.root/"values.mod"]).hexdigest())
+        await self.call("tina_edit_components", source="stage.lib", filename="out.lib", changes={
+            "GLOBAL@RF": {"unit": "raw", "value": 1500},
+            "SUB:STAGE@GAIN": {"unit": "raw", "expression": "1 + RF / Rin"}})
+        output = (self.root / "out.lib").read_bytes()
+        self.assertEqual(output, b".param RF=1500 Rin=10\n.subckt STAGE A B\n.param gain={1 + RF / Rin}\n.ends STAGE\r\n")
+        self.assertEqual(schematic.Snapshot.load(self.root, "out.lib").parts["SUB:STAGE@GAIN"].value, 151)
+        self.assertTrue(all(p.read_bytes() == raw for p, raw in originals.items()))
+
+    async def test_local_forward_references_and_model_formula_sweep(self):
+        (self.root / "scoped.lib").write_bytes(
+            b".param x=8\n.subckt A 1 2\n.model Q NPN (BF={gain * 2})\n"
+            b".param gain='sqrt(x) + max(1, y)' y=2 x=9\n.ends A\n.param z={-2^2 + 2**3**2}")
+        snapshot = schematic.Snapshot.load(self.root, "scoped.lib")
+        self.assertEqual(snapshot.parts["GLOBAL@Z"].value, 508)
+        self.assertEqual(snapshot.parts["SUB:A/MODEL:Q@BF"].value, 10)
+        plan = {**SWEEP, "source": "scoped.lib", "component_axes": {"SUB:A@X": {"unit": "raw", "values": [9, 16]}}}
+        report = await self.call("tina_prepare_component_sweep", plan=plan)
+        values = [schematic.Snapshot.load(self.root, r["external_model"]["filename"]).parts["SUB:A/MODEL:Q@BF"].value
+                  for r in report["runs"]]
+        self.assertEqual(values, [10, 12])
+
+    async def test_sweeping_a_formula_replaces_it_even_at_nominal_value(self):
+        (self.root / "stage.lib").write_bytes(b".param A=2 B={A*5}\n")
+        plan = {**SWEEP, "source": "stage.lib", "component_axes": {
+            "GLOBAL@A": {"unit": "raw", "values": [3, 4]}, "GLOBAL@B": {"unit": "raw", "values": [10]}}}
+        report = await self.call("tina_prepare_component_sweep", plan=plan)
+        self.assertEqual([Path(r["external_model"]["path"]).read_bytes() for r in report["runs"]],
+                         [b".param A=3 B=10\n", b".param A=4 B=10\n"])
+
+    async def test_nested_macro_formula_updates_every_length_and_resolves_locally(self):
+        self.source.write_bytes(circuit(nested_macro("Box", vendor_macro())))
+        key = "Box/U1/SUB:STAGE@GAIN"
+        report = await self.call("tina_edit_components", source=self.source.name, filename="new.tsc",
+                                 changes={key: {"unit": "raw", "expression": "abs(OFF) * 50k"}})
+        self.assertEqual(report["changes"][key]["value"], 100)
+        self.assertEqual(report["changes"][key]["dependencies"], ["Box/U1/SUB:STAGE@OFF"])
+        self.assertEqual((self.root / "new.tsc").read_bytes(),
+                         circuit(nested_macro("Box", vendor_macro(gain=b"{abs(OFF) * 50k}"))))
+
+    async def test_formula_input_rejects_unsafe_or_invalid_computation_before_writing(self):
+        (self.root / "test.lib").write_bytes(b".param A=2 B={A*3}\n")
+        for expression in ["B + 1", "unknown", "1/0", "sqrt(-1)", "10**1000", "1 +",
+                           "1,2", "1\n.include bad.inc", "1} X={2", "open(1)", "__import__('os')",
+                           "(" * 20 + "1" + ")" * 20, "1+" * 50 + "1"]:
+            with self.subTest(expr=expression), self.assertRaises(ToolError):
+                await self.call("tina_edit_components", source="test.lib", filename="bad.lib",
+                                changes={"GLOBAL@A": {"unit": "raw", "expression": expression}})
+        self.assertFalse((self.root / "bad.lib").exists())
+
+    async def test_late_invalid_derived_value_prevents_every_write(self):
+        include_chain(self.root)
+        plan = {**DERIVED_SWEEP, "component_axes": {"GLOBAL@RIN": {"unit": "raw", "values": [10, 0]}}}
+        with self.assertRaisesRegex(ToolError, "arithmetic"):
+            await self.call("tina_prepare_component_sweep", plan=plan)
+        self.assertEqual(len(list(self.root.iterdir())), 4)
+
+    async def test_unsupported_vendor_expression_cannot_shadow_into_a_global_value(self):
+        path = self.root / "model.lib"
+        path.write_bytes(b".param a=5\n.subckt stage 1 2\n.param a={IF(X>0,1,2)}\n"
+                         b".param b={a*2} c={5V / 10mA}\n.ends\n")
+        result = await self.call("tina_list_components", filename=path.name)
+        self.assertEqual({x["reference"]: x["value"] for x in result["components"]},
+                         {"GLOBAL@A": 5, "SUB:STAGE@C": 500})
+
+    async def test_include_paths_cycles_and_budget_are_bounded(self):
+        path = self.root / "root.lib"
+        (self.root / "cycle.inc").write_bytes(b".include root.lib")
+        (self.root / "fragment.inc").write_bytes(b".end")
+        (self.root / "huge.inc").write_bytes(b"*" * 65536)
+        for index in range(9):
+            (self.root / f"part{index}.inc").write_text(f".inc part{index + 1}.inc", encoding="ascii")
+        for name in ["../demo.lib", "file.txt", "C:/outside.lib", "cycle.inc", "huge.inc", "part0.inc",
+                     "fragment.inc", "missing.lib", "https://invalid.example/bad.lib"]:
+            path.write_text(f'.include "{name}"', encoding="ascii")
+            with self.subTest(name=name), self.assertRaises(ToolError):
+                await self.call("tina_list_components", filename=path.name)
 
     async def test_subcircuit_defaults_and_instance_overrides_have_distinct_paths(self):
         source = (b".subckt Amp 1 2\n+ PARAMS: gain=2\n.ends Amp\n"
@@ -494,6 +590,16 @@ class ComponentRuns(BatchFixture):
             self.assertEqual(variant["changes"][self.field]["value"], value)
             self.assertEqual(Path(external["path"]).read_bytes(), LIBRARY.replace(b"100", str(int(value)).encode()))
             self.assertEqual(external["source_sha256"], hashlib.sha256(LIBRARY).hexdigest())
+
+    async def test_included_axis_drives_recalculated_bound_gain_and_baseline_deltas(self):
+        include_chain(self.root)
+        self.field = "U1/SUB:STAGE@GAIN"
+        report = await self.execute(DERIVED_SWEEP)
+        self.assertEqual(report["status"], "completed", report.get("failure"))
+        self.assertEqual(self.opened, [100, 200, 50])
+        self.assertEqual([r["metrics"][0]["delta_max"] for r in report["runs"]], [0, 100, -50])
+        self.assertEqual(report["plan"]["runs"][1]["target_changes"][self.field]["value"], 200)
+        self.assertEqual(len(report["plan"]["includes"]), 2)
 
     async def test_model_sweep_collects_and_compares_each_opened_variant(self):
         self.field = "T1@BF"

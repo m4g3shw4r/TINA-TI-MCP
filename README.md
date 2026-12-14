@@ -37,10 +37,10 @@ Open the copy yourself in TINA-TI. Select an analysis and export a numeric trace
 | `tina_list_files` | Set `source` to `workspace` or `examples`. Optional `query` filters by substring. Returns names and total matches. |
 | `tina_copy_example` | Use an exact listed `example` and a fresh `filename` ending in .tsc. Copies up to 16 MiB. |
 | `tina_list_components` | Lists editable fields by `filename` with units, values and a source checksum. Each embedded model field includes its `model` name. Use `offset` and `limit` to see all fields. |
-| `tina_edit_components` | Applies 1–32 numeric edits to a new .tsc, .lib, .mod or .cir copy with the same extension. |
+| `tina_edit_components` | Applies 1–32 values or SPICE expressions to a new .tsc, .lib, .mod, .inc or .cir copy with the same extension. |
 | `tina_prepare_component_sweep` | Creates a workspace copy for each component combination without opening the editor. |
 | `tina_create_netlist` | Provide a new .cir `filename` and ASCII SPICE `text` with title, circuit body and final .END. Maximum 64 KiB after CRLF conversion. |
-| `tina_read_netlist` | Reads UTF-8 or ASCII .cir, .lib or .mod text up to 64 KiB by `filename`. |
+| `tina_read_netlist` | Reads one UTF-8 or ASCII .cir, .lib, .mod or .inc file up to 64 KiB by `filename`. It returns the original text. |
 | `tina_read_results` | Reads a .txt, .csv or .tsv `filename` up to 8 MiB. Returns columns, rows, row count and full-table extrema. |
 | `tina_read_dc_table` | Reads a saved .txt or .tsv operating point up to 8 MiB. Returns signed readings and counts by kind. |
 | `tina_validate_parameters` | Checks `analysis` and `parameters` offline and returns normalized inputs without touching TINA. |
@@ -192,7 +192,7 @@ The format is undocumented. Binary and parser checks cannot establish that TINA 
 
 ### External SPICE files and nested vendor macros
 
-Use trusted, self-contained copies in the workspace. Call `tina_list_components` on the external `.lib`, `.mod` or `.cir` file or on the `.tsc` containing a macro. Use the returned keys exactly. A slash indicates a scope inside the file. It never selects another file.
+Use trusted workspace copies. Call `tina_list_components` on the root `.lib`, `.mod`, `.inc` or `.cir` file or on the `.tsc` containing a macro. Use the returned keys exactly. A slash indicates a scope inside the file. It never selects another file.
 
 | Example reference | What changes |
 |---|---|
@@ -203,7 +203,7 @@ Use trusted, self-contained copies in the workspace. Call `tina_list_components`
 | `U1/SUB:TL431/MODEL:DMOD1@RS` | A diode model inside a vendor SPICE definition |
 | `D1/D1@IS` | A diode inside a nested OBSS schematic |
 
-Editing a definition can affect every instance that uses it. An explicit override changes the selected call. The server does not evaluate expressions or infer which default a circuit uses. The `raw` unit means an untyped SPICE parameter in its own scale. For example, `-2m` is returned as `-0.002`. The device model units above also apply to SPICE cards. NMOS and PMOS cards support `VTO`, `KP`, `RS`, `RD` and `IS` where present.
+Editing a definition can affect every instance that uses it. An explicit override changes the selected call. The server evaluates defaults in their declaration scope. It does not simulate runtime instance selection. The `raw` unit means an untyped SPICE parameter in its own scale. For example, `-2m` is returned as `-0.002`. The device model units above also apply to SPICE cards. NMOS and PMOS cards support `VTO`, `KP`, `RS`, `RD` and `IS` where present.
 
 For example, copy `RTD Simulator/RTD3.TSC` to `rtd.tsc` using `tina_copy_example`. Verify its parameter listing and pass the following arguments to `tina_edit_components`.
 
@@ -215,7 +215,43 @@ For example, copy `RTD Simulator/RTD3.TSC` to `rtd.tsc` using `tina_copy_example
 }
 ```
 
-Standalone files are limited to 64 KiB, 8,192 lines and 4,096 bytes per line. Each SPICE block supports up to 2,048 editable fields and four nested subcircuits. The schematic reader descends through up to four nested vendor records. Only numeric literals are editable. Unsupported macros stay opaque. Use a self-contained file without includes, external library directives, controls, encrypted content or conditional sections. Stored paths are never followed. The reader preserves unrelated bytes and does not execute the text. These checks cannot establish that a third-party model is safe to simulate.
+### SPICE expressions and include chains
+
+For example, put these three trusted files in the same workspace. Use `root.lib` as the source in MCP calls.
+
+| File | Contents |
+|---|---|
+| `root.lib` | `.include "stage.inc"` |
+| `values.mod` | `.param R=600m` |
+
+Use these lines in `stage.inc`.
+
+```spice
+.inc values.mod
+.subckt TL431 A K R
+.model DMOD1 D (RS={R / 2})
+.ends TL431
+```
+
+This small example supplies a parameter for an existing schematic. It is not a complete regulator model. `tina_list_components` returns `GLOBAL@R` and `SUB:TL431/MODEL:DMOD1@RS` with its resolved value of 0.3 ohm, original expression and direct dependencies. To replace a formula in a new copy, give `tina_edit_components` an `expression` without surrounding braces. Supply exactly one of `value` or `expression` per change.
+
+```json
+{
+  "source": "root.lib",
+  "filename": "quarter.lib",
+  "changes": {
+    "SUB:TL431/MODEL:DMOD1@RS": {"unit": "ohm", "expression": "R / 4"}
+  }
+}
+```
+
+The new file contains `RS={R / 4}` and resolves to 0.15 ohm. Changing an input preserves dependent expressions. Setting a formula field to a numeric value replaces the formula, even when the number equals its original result.
+
+**Expression limits.** External files and framed vendor SPICE subcircuits support single-line braced or single-quoted numeric expressions in parameter assignments, instance overrides and recognized model fields. Names are case insensitive. Lookups use enclosing subcircuit scopes before global parameters and allow forward references. The evaluator supports engineering suffixes, `PI`, parentheses, unary signs, `+ - * /`, right-associative powers `^` and `**`, `ABS`, `SQRT`, `EXP`, `LN`, `LOG10`, two-argument `MIN`, `MAX`, `POW` and `PWR` (absolute base). It does not infer dimensions or execute code. Each expression allows 240 ASCII characters, 96 tokens, and 16 levels each of arithmetic and parameter dependencies. Unsupported functions and unresolved names are omitted. Invalid arithmetic or cycles can prevent loading a block. Binary fields accept only numbers.
+
+**Include limits.** Only standalone workspace files expand `.include` or `.inc`. Each operand must be one plain filename, optionally quoted. The server rejects paths, links, repeated files, cycles and `.end` in fragments. All inputs together may use 64 KiB, 16 files including the root and eight include levels. Expanded text permits 8,192 lines and 4,096 bytes per line. Each SPICE block supports up to 2,048 editable fields and four nested subcircuits. The schematic reader descends through four nested vendor records. Stored schematic paths are never followed. Library sections, controls, encrypted content and conditional directives are unsupported.
+
+Each operation snapshots the chain once. Generated model copies contain the expanded text, so later library changes cannot alter them. Listings and reports include child SHA-256 hashes in `includes` and the expanded input digest in `expanded_sha256`. The root digest covers its original bytes. These checks cannot establish that a third-party model is safe to simulate.
 
 ## Batch runs and parameter sweeps
 
@@ -241,11 +277,31 @@ An external file can differ from the copy stored in TINA. To run a sweep, explic
 }
 ```
 
-1. `tina_plan_batch` checks all values and bindings before writing. Each axis needs a distinct target with matching parameter, model name, kind and unit.
+1. `tina_plan_batch` recalculates every case and checks the bindings before writing. Each axis must drive a bound field directly or through an expression. Bindings need distinct targets with matching parameter, model name, kind and unit.
 2. `tina_prepare_component_sweep` produces a fresh model and schematic per case. Omit `target` to produce only external files offline. For a macro-only sweep use the schematic as `source` and the listed schematic keys as axes.
 3. In desktop mode, `tina_run_batch` takes the plan and a verified `editor_id`. It opens each generated schematic, exports results and compares compatible metrics to the first case. Each run links both copies, changes and checksums under `schematic` and `schematic.external_model`.
 
 The binding transfers only the selected numeric values. Other circuit and model content comes from the target schematic. It never redirects TINA's library search path. A standalone library has no runnable circuit and requires a bound target for automatic simulation. File creation is atomic per file. A later write failure can leave a completed copy in the workspace.
+
+### Sweep a formula input
+
+Use the three files above with a workspace copy of `TI Test Circuits/TL432 Test Circuit.TSC` named `test.tsc`. Check both field listings first. This plan varies `R` and binds the calculated diode resistance to the matching field in U1.
+
+```json
+{
+  "plan": {
+    "source": "root.lib",
+    "analysis": "transient",
+    "component_axes": {"GLOBAL@R": {"unit": "raw", "values": [0.6, 0.25, 1]}},
+    "target": {
+      "filename": "test.tsc",
+      "bindings": {"SUB:TL431/MODEL:DMOD1@RS": "U1/SUB:TL431/MODEL:DMOD1@RS"}
+    }
+  }
+}
+```
+
+The preview shows 0.3, 0.125 and 0.5 ohm in `target_changes`. Offline preparation writes three independent model and schematic pairs. In desktop mode `tina_run_batch` collects exports and compares compatible results against the first run. A calculation error in any case stops preflight before the first copy or analysis.
 
 ### Sweep schematic values
 

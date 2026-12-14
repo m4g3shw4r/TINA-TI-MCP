@@ -93,12 +93,13 @@ Plan = Batch | Sweep | ComponentSweep
 
 
 def _bind(root: Path, source: schematic.Snapshot, target: ModelTarget, keys: list[str]) -> schematic.Snapshot:
-    """Require one unique, matching embedded destination for every external sweep axis."""
+    """Require distinct matching destinations driven by the sweep axes, directly or via formulas."""
     if not source.external or Path(target.filename).suffix.lower() not in files.SCHEMATICS:
         raise ValueError("A model target requires an external SPICE source and a .tsc target.")
-    if sorted(target.bindings) != keys or len(set(target.bindings.values())) != len(keys):
-        raise ValueError("Bind every model axis to a distinct schematic field.")
+    if len(set(target.bindings.values())) != len(target.bindings):
+        raise ValueError("Each binding needs a distinct schematic field.")
     destination = schematic.Snapshot.load(root, target.filename)
+    covered = set()
     for key, name in target.bindings.items():
         src, dst = source.parts.get(key), destination.parts.get(name)
         if (not src or not dst or not src.model or not dst.model or not src.kind
@@ -106,6 +107,21 @@ def _bind(root: Path, source: schematic.Snapshot, target: ModelTarget, keys: lis
                 or key.partition("@")[2] != name.partition("@")[2]
                 or (src.kind == "PARAM" and not name.endswith("/" + key))):
             raise ValueError(f"Binding {key} to {name} requires matching model, parameter and unit.")
+        # Sweeping a formula replaces it, so its original inputs no longer drive the binding.
+        pending = [key]
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if current not in keys:
+                pending.extend(source.parts[current].dependencies)
+        if seen.isdisjoint(keys):
+            raise ValueError(f"Binding {key} is independent of all sweep axes.")
+        covered.update(seen.intersection(keys))
+    if covered != set(keys):
+        raise ValueError("Every sweep axis must drive at least one bound schematic field.")
     return replace(source, target=destination)
 
 
@@ -125,13 +141,11 @@ def prepare_variants(root: Path, plan: ComponentSweep) -> tuple[list[Variant], s
         changes = {key: schematic.Setting(unit=axis.unit, value=value)
                    for key, axis, value in zip(keys, axes, values, strict=True)}
         target_changes = None
-        if snapshot.external:
-            snapshot.render(changes)
-        else:
-            snapshot.check(changes)
+        _, resolved = snapshot.render(changes)
         if snapshot.target and plan.target:
-            target_changes = {plan.target.bindings[key]: setting for key, setting in changes.items()}
-            snapshot.target.check(target_changes)
+            target_changes = {name: schematic.Setting(unit=resolved[key].unit, value=resolved[key].value)
+                              for key, name in plan.target.bindings.items()}
+            snapshot.target.render(target_changes)
         cases.append(Variant(name=f"run-{index:02d}", analysis=plan.analysis,
                              parameters=plan.parameters, components=changes, target_changes=target_changes))
     return cases, snapshot
@@ -190,7 +204,8 @@ def expand(plan: Batch | Sweep) -> list[Case]:
 def preview(cases: list[Case] | list[Variant], snapshot: schematic.Snapshot | None = None) -> dict:
     """Describe a validated batch with explicit baselines and normalized parameters."""
     first = {}
-    source = {"source": snapshot.source, "source_sha256": snapshot.sha256} if snapshot else {}
+    source = {"source": snapshot.source, "source_sha256": snapshot.sha256,
+              **snapshot.provenance()} if snapshot else {}
     if snapshot and snapshot.target:
         source.update(target=snapshot.target.source, target_sha256=snapshot.target.sha256)
     return {**source, "run_count": len(cases), "runs": [

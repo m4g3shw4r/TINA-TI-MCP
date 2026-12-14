@@ -1,5 +1,6 @@
 """Bounded file operations for a trusted, private simulation directory."""
 
+import hashlib
 import os
 import re
 import stat
@@ -10,7 +11,7 @@ NETLIST_BYTES = 64 * 1024
 EXPORT_BYTES = 8 * 1024 * 1024
 SCHEMATIC_BYTES = 16 * 1024 * 1024
 MAX_ENTRIES = 10_000
-NETLISTS = {".cir", ".lib", ".mod"}
+NETLISTS = {".cir", ".lib", ".mod", ".inc"}
 EXPORTS = {".txt", ".csv", ".tsv"}
 SCHEMATICS = {".tsc"}
 
@@ -80,6 +81,48 @@ def read_file(path: Path, maximum: int) -> bytes:
     if len(data) > maximum:
         raise ValueError(f"File exceeds {maximum} bytes. Use a smaller export or model.")
     return data
+
+
+_INCLUDE = re.compile(rb"""(?i)\.inc(?:lude)?[ \t]+(?:"([^"]+)"|'([^']+)'|([^ \t;]+))[ \t]*(?:;.*)?""")
+_MAX_INCLUDE_DEPTH = 8
+_MAX_MODEL_FILES = 16
+
+
+def expand_includes(root: Path, source: str, data: bytes) -> tuple[bytes, dict[str, str]]:
+    """Inline plain workspace .inc/.include operands, returning a bounded deck and pinned child hashes."""
+    seen = {source.casefold()}
+    hashes = {}
+    budget = len(data)
+
+    def expand(content: bytes, depth: int) -> bytes:
+        nonlocal budget
+        output = bytearray()
+        for line in content.splitlines(keepends=True):
+            text = line.strip()
+            if depth and re.match(rb"(?i)\.end(?:\s|;|$)", text):
+                raise ValueError("Included fragments must not terminate the parent deck with .END.")
+            if not re.match(rb"(?i)\.inc(?:lude)?\b", text):
+                output.extend(line)
+                continue
+            match = _INCLUDE.fullmatch(text)
+            if not match or depth >= _MAX_INCLUDE_DEPTH or len(seen) >= _MAX_MODEL_FILES:
+                raise ValueError("Use one workspace include name, up to eight levels and 16 files total.")
+            name = next(part for part in match.groups() if part is not None).decode("utf-8")
+            path = workspace_file(root, name, NETLISTS)
+            if name.casefold() in seen:
+                raise ValueError(f"Repeated or cyclic SPICE include at {name}.")
+            seen.add(name.casefold())
+            child = read_file(path, NETLIST_BYTES - budget)
+            budget += len(child)
+            hashes[name] = hashlib.sha256(child).hexdigest()
+            block = expand(child.removeprefix(b"\xef\xbb\xbf"), depth + 1)
+            output.extend(block)
+            if not block.endswith((b"\n", b"\r")):
+                output.extend(line[len(line.rstrip(b"\r\n")):])
+        return bytes(output)
+
+    body = data.removeprefix(b"\xef\xbb\xbf")
+    return data[:len(data) - len(body)] + expand(body, 0), hashes
 
 
 def create_file(path: Path, data: bytes) -> dict[str, str | int]:

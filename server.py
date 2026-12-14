@@ -123,7 +123,7 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_read_netlist(filename: Name) -> dict[str, object]:
-        """Read a local UTF-8 .cir, .lib or .mod file up to 64 KiB as untrusted text."""
+        """Read one local .cir, .lib, .inc or .mod file up to 64 KiB without expanding includes."""
         path = files.workspace_file(root, filename, files.NETLISTS)
         return {"filename": filename, "text": files.read_file(path, files.NETLIST_BYTES).decode("utf-8-sig")}
 
@@ -167,17 +167,17 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_list_components(filename: Name, offset: Offset = 0, limit: Limit = 25) -> dict[str, object]:
-        """List editable .tsc fields including vendor macros, or literal fields in a workspace .lib/.mod/.cir."""
+        """List editable schematic or SPICE fields, including resolved expressions and workspace include hashes."""
         source = schematic.Snapshot.load(root, filename)
         records = list(source.parts.values())
-        return {"filename": filename, "sha256": source.sha256, "total": len(records),
+        return {"filename": filename, "sha256": source.sha256, **source.provenance(), "total": len(records),
                 "components": [{"reference": p.reference, "unit": p.unit, "value": p.value, **p.metadata()}
                                for p in records[offset:offset + limit]]}
 
     @server.tool(annotations=CREATE)
     @_report_errors
-    def tina_edit_components(source: Name, filename: Name, changes: schematic.Changes) -> dict[str, object]:
-        """Copy a .tsc/.lib/.mod/.cir with specified numeric edits. Use listed scoped references and units."""
+    def tina_edit_components(source: Name, filename: Name, changes: schematic.Edits) -> dict[str, object]:
+        """Copy a circuit or SPICE file with unit and value or expression (no braces). Inline workspace includes."""
         return schematic.Snapshot.load(root, source).write(root, filename, changes)
 
     @server.tool(annotations=CREATE)

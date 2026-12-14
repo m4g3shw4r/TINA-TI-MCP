@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import files
 import model_fields
+import spice_expression
 import spice_fields
 from model_fields import Component
 
@@ -32,6 +33,17 @@ class Setting(BaseModel):
 
 
 Changes = Annotated[dict[Reference, Setting], Field(min_length=1, max_length=32)]
+
+
+class Formula(BaseModel):
+    """An arithmetic expression without delimiters, written as a braced SPICE assignment."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    unit: Unit
+    expression: Annotated[str, Field(min_length=1, max_length=spice_expression.MAX_CHARS)]
+
+
+Edits = Annotated[dict[Reference, Setting | Formula], Field(min_length=1, max_length=32)]
 
 # Empirical OBSS V1.10 layout from TINA-TI 9 EXAMPLES, not a published format.
 _MAGIC = b"OBSS\x1a\x01" + bytes(5)
@@ -168,7 +180,8 @@ def _macro(data: bytes, start: int, end: int, revision: int, depth: int) -> dict
             span = replace(span, lengths=(*span.lengths, nested - 4, start - 4))
         path = f"{label}/{key}"
         if len(path) <= 512:
-            result[path] = replace(part, reference=path, literal=span)
+            deps = tuple(f"{label}/{dep}" for dep in part.dependencies)
+            result[path] = replace(part, reference=path, literal=span, dependencies=deps)
     return result
 
 
@@ -245,6 +258,13 @@ class Snapshot:
     parts: dict[str, Component]
     sha256: str
     target: "Snapshot | None" = None
+    includes: dict[str, str] | None = None
+
+    def provenance(self) -> dict:
+        """Return pinned input checksums for an expanded external model."""
+        if not self.includes:
+            return {}
+        return {"includes": self.includes, "expanded_sha256": hashlib.sha256(self.data).hexdigest()}
 
     @property
     def external(self) -> bool:
@@ -257,10 +277,14 @@ class Snapshot:
         path = files.workspace_file(root, source, files.SCHEMATICS | files.NETLISTS)
         external = path.suffix.lower() in files.NETLISTS
         data = files.read_file(path, files.NETLIST_BYTES if external else files.SCHEMATIC_BYTES)
+        digest = hashlib.sha256(data).hexdigest()
+        includes = None
+        if external:
+            data, includes = files.expand_includes(root, source, data)
         parts = spice_fields.external(data) if external else inspect(data)
-        return cls(source, data, parts, hashlib.sha256(data).hexdigest())
+        return cls(source, data, parts, digest, includes=includes)
 
-    def check(self, changes: dict[str, Setting]) -> dict[int, tuple[int, bytes]]:
+    def check(self, changes: Edits) -> dict[int, tuple[int, bytes]]:
         """Validate all changes and return bounded binary and text patches or raise ValueError."""
         for reference, setting in changes.items():
             if reference not in self.parts:
@@ -268,6 +292,11 @@ class Snapshot:
             if setting.unit != self.parts[reference].unit:
                 raise ValueError(f"Expected {self.parts[reference].unit} for {reference}.")
             label, _, parameter = reference.partition("@")
+            if isinstance(setting, Formula):
+                if not self.parts[reference].literal or not (self.external or "/" in reference):
+                    raise ValueError("Expressions require a SPICE text file or vendor macro assignment.")
+                spice_expression.tokens(setting.expression)
+                continue
             if self.parts[reference].kind == "PARAM":
                 continue
             if self.parts[reference].model is not None:
@@ -280,11 +309,12 @@ class Snapshot:
                 hz = changes.get(frequency, self.parts[frequency]).value
                 if seconds * hz > 0.5:
                     raise ValueError(f"{edge} must fit within half a period.")
-        edits = ((self.parts[key], change.value) for key, change in changes.items())
+        edits = ((self.parts[key], change.expression if isinstance(change, Formula) else change.value)
+                 for key, change in changes.items())
         return model_fields.patches(self.data, edits, files.NETLIST_BYTES if self.external else files.SCHEMATIC_BYTES)
 
-    def render(self, changes: dict[str, Setting]) -> bytes:
-        """Build and reparse one complete variant in memory or raise ValueError."""
+    def render(self, changes: Edits) -> tuple[bytes, dict[str, Component]]:
+        """Return verified bytes and recalculated fields or raise ValueError before writing."""
         patches = self.check(changes)
         output = bytearray()
         cursor = 0
@@ -296,21 +326,29 @@ class Snapshot:
         data = bytes(output)
         checked = spice_fields.external(data) if self.external else inspect(data)
         if checked.keys() != self.parts.keys():
-            raise ValueError("Edited file has a different set of fields.")
+            raise ValueError("Edited file has unresolved or missing fields. Check expression names and syntax.")
         for name, part in self.parts.items():
-            expected = changes[name].value if name in changes else part.value
             actual = checked[name]
-            if (actual.value, actual.unit, actual.metadata()) != (expected, part.unit, part.metadata()):
+            change = changes.get(name)
+            formula = part.expression
+            if change is not None:
+                formula = change.expression if isinstance(change, Formula) else None
+            if (actual.unit, actual.model, actual.kind, actual.expression) != (part.unit, part.model, part.kind, formula):
+                raise ValueError(f"Unexpected field layout for {name} before writing.")
+            if formula is None and actual.value != (change.value if isinstance(change, Setting) else part.value):
                 raise ValueError(f"Verification failed for {name} before writing.")
-        return data
+            if formula is not None and actual.kind != "PARAM" and (change is not None or actual.value != part.value):
+                model_fields.validate(name.partition("@")[2], actual.value)
+        return data, checked
 
-    def write(self, root: Path, filename: str, changes: dict[str, Setting]) -> dict:
+    def write(self, root: Path, filename: str, changes: Edits) -> dict:
         """Publish a new verified model or schematic without modifying the source."""
         target = files.workspace_file(root, filename, {Path(self.source).suffix.lower()})
-        data = self.render(changes)
+        data, checked = self.render(changes)
         info = files.create_file(target, data)
         return {**info, "filename": filename, "sha256": hashlib.sha256(data).hexdigest(),
-                "source": self.source, "source_sha256": self.sha256, "changes": {
-                    name: {"previous": self.parts[name].value, **setting.model_dump(), **self.parts[name].metadata()}
+                "source": self.source, "source_sha256": self.sha256, **self.provenance(), "changes": {
+                    name: {"previous": self.parts[name].value, "unit": setting.unit,
+                           "value": checked[name].value, **checked[name].metadata()}
                     for name, setting in changes.items()
                 }}

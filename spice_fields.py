@@ -1,4 +1,4 @@
-"""Literal parameters in workspace SPICE files and framed TINA vendor subcircuits."""
+"""Numeric parameters in workspace SPICE files and framed TINA vendor subcircuits."""
 
 from collections.abc import Iterable, Iterator
 import math
@@ -6,6 +6,7 @@ import re
 import struct
 
 from model_fields import Component, Literal, model_unit, number
+import spice_expression
 
 # Scope names and the optional schematic instance prefix are separate from file paths.
 _NAME = rb"[A-Za-z0-9_][A-Za-z0-9_.$+-]{0,47}"
@@ -14,7 +15,7 @@ _INSTANCE = re.compile(rb"(?i)(X[A-Za-z0-9_.$+-]{1,47})(?=\s)")
 _MODEL = re.compile(rb"(?i)\.model\s+(" + _NAME + rb")\s+([a-z][a-z0-9_]{0,23})(?=[\s(]|$)\s*(\(?)")
 _PARAM = re.compile(rb"(?i)\.params?\s+")
 _DEFAULTS = re.compile(rb"(?i)(?:^|\s)params\s*:\s*")
-_ASSIGN = re.compile(rb"(?i)([a-z_][a-z0-9_]{0,47})\s*=\s*([^\s,()]+)")
+_ASSIGN = re.compile(rb"(?i)([a-z_][a-z0-9_]{0,47})\s*=\s*(\{[^{}]+\}|'[^']+'|[^\s,(){}']+)(?=[\s,)]|$)")
 _BLOCKED = re.compile(rb"(?i)\.(?:inc(?:lude)?|lib|load|control|shell|exec|savebias|loadbias|if|elseif|protect|prot|alter)\b")
 # Counted string lists in revision 54–66 macro records. Require a matching pin table afterwards.
 _FRAME = re.compile(rb"\x00\x01(..)\x00\x00(?=.[\x20-\x7e\t\x00])", re.S)
@@ -79,7 +80,7 @@ def _statements(lines: Iterable[Line]) -> Iterator[list[Line]]:
         if not text or text.lstrip().startswith(b"*"):
             continue
         if _BLOCKED.match(text.lstrip()):
-            raise ValueError("Use a self-contained SPICE file without includes, controls or conditional sections.")
+            raise ValueError("Unsupported SPICE directive. Expand workspace includes before parsing.")
         if not text.lstrip().startswith(b"+"):
             if group:
                 yield group
@@ -116,7 +117,7 @@ def _check_parameters(group: list[Line], cursor: int, scope: str, seen: set[tupl
 
 def _assignments(lines: list[Line], cursor: int, opened: bool, scope: str, model: str,
                  kind: str, lengths: tuple[int, ...]) -> list[Component]:
-    """Accept only complete lists of literal assignments. Never expose part of an expression."""
+    """Keep complete scalar assignments and exact source spans for later expression resolution."""
     fields = []
     closed = False
     for index, (pos, raw) in enumerate(lines):
@@ -140,14 +141,19 @@ def _assignments(lines: list[Line], cursor: int, opened: bool, scope: str, model
             unit = model_unit(kind, key)
             if unit is None:
                 continue
-            try:
-                value = number(token[2], unit)
-            except ValueError:
-                return []
-            if not math.isfinite(value):
-                return []
+            expression = None
+            if token[2][:1] in (b"{", b"'"):
+                expression = token[2][1:-1].decode("ascii")
+                value = 0.0  # Resolved only after forward declarations are known.
+            else:
+                try:
+                    value = number(token[2], unit)
+                except ValueError:
+                    return []
+                if not math.isfinite(value):
+                    return []
             span = Literal(len(token[2]), pos - 1 if lengths else None, lengths)
-            fields.append(Component(f"{scope}@{key}", unit, value, pos + token.start(2), model, span, kind))
+            fields.append(Component(f"{scope}@{key}", unit, value, pos + token.start(2), model, span, kind, expression))
     return fields if opened == closed else []
 
 
@@ -219,7 +225,7 @@ def _parse(lines: Iterable[Line], prefix: str, lengths: tuple[int, ...]) -> dict
             result[field.reference] = field
     if stack:
         raise ValueError("Unclosed SPICE subcircuit.")
-    return result
+    return spice_expression.resolve(result, prefix)
 
 
 def external(data: bytes) -> dict[str, Component]:
