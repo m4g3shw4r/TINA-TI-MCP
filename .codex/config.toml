@@ -1,0 +1,4 @@
+[mcp_servers.tina_ti]
+command = 'D:\Mageshwar\Calton\tina-ti-mcp\.venv\Scripts\python.exe'
+args = ['-B', 'D:\Mageshwar\Calton\tina-ti-mcp\server.py']
+startup_timeout_sec = 30
