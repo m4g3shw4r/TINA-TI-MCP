@@ -167,23 +167,23 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_list_components(filename: Name, offset: Offset = 0, limit: Limit = 25) -> dict[str, object]:
-        """List editable RLC, DC voltage/current and generator fields with exact keys, values and units."""
+        """List passive, source and embedded diode, transistor and op-amp model fields with exact keys and units."""
         source = schematic.Snapshot.load(root, filename)
         records = list(source.parts.values())
         return {"filename": filename, "sha256": source.sha256, "total": len(records),
-                "components": [{"reference": p.reference, "unit": p.unit, "value": p.value}
+                "components": [{"reference": p.reference, "unit": p.unit, "value": p.value, **p.metadata()}
                                for p in records[offset:offset + limit]]}
 
     @server.tool(annotations=CREATE)
     @_report_errors
     def tina_edit_components(source: Name, filename: Name, changes: schematic.Changes) -> dict[str, object]:
-        """Write a new .tsc with passive or source changes. Use listed keys like V1 or Vin@frequency and unit/value pairs."""
+        """Write a new .tsc with listed passive, source or model fields. Use keys like T1@BF with unit/value pairs."""
         return schematic.Snapshot.load(root, source).write(root, filename, changes)
 
     @server.tool(annotations=CREATE)
     @_report_errors
     def tina_prepare_component_sweep(plan: batch.ComponentSweep) -> dict[str, object]:
-        """Create verified .tsc copies offline for a grid of passive and/or source fields without simulating."""
+        """Create verified .tsc copies offline for a grid of passive, source or embedded model fields."""
         cases, source = batch.prepare_variants(root, plan)
         report = batch.preview(cases, source)
         for case, run in zip(cases, report["runs"], strict=True):

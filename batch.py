@@ -55,7 +55,7 @@ class Sweep(BaseModel):
 
 
 class ComponentAxis(BaseModel):
-    """Explicit values in the unit listed for the passive or source parameter."""
+    """Explicit values in the unit listed for the passive, source or model parameter."""
 
     model_config = _OPTIONS
     unit: schematic.Unit

@@ -1,4 +1,4 @@
-"""Copy-on-write support for observed TINA-TI OBSS passive and independent source records."""
+"""Copy-on-write support for observed TINA-TI OBSS components and embedded models."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -12,10 +12,12 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 import files
+import model_fields
+from model_fields import Component
 
-Unit = Literal["ohm", "F", "H", "V", "A", "Hz", "deg", "s"]
+Unit = Literal["ohm", "F", "H", "V", "A", "Hz", "deg", "s", "1", "V/s", "A/V^2"]
 _LABEL = r"[A-Za-z][A-Za-z0-9_.+:() -]{0,31}"
-_REFERENCE = rf"^{_LABEL}(?:@(?:offset|amplitude|frequency|phase|edge|width|delay))?$"
+_REFERENCE = rf"^{_LABEL}(?:@(?:offset|amplitude|frequency|phase|edge|width|delay|[A-Z]{{1,5}}))?$"
 Reference = Annotated[str, Field(pattern=_REFERENCE)]
 Value = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
@@ -52,25 +54,15 @@ _REVISIONS = {53, 54, 55, 57, 66}
 _MAX_RECORDS = 100_000
 
 
-@dataclass(frozen=True)
-class Component:
-    """One editable numeric field and its byte offset in the source snapshot."""
-
-    reference: str
-    unit: str
-    value: float
-    offset: int
-
-
-def _header(data: bytes, start: int, end: int, revision: int) -> tuple[str, int]:
-    """Check the shared two-pin header and return its label and footprint position."""
+def _header(data: bytes, start: int, end: int, revision: int, pin_count: int = 2) -> tuple[str, int]:
+    """Check the shared component header and return its label and footprint position."""
     if end < start + 92:
         raise ValueError("Truncated component record.")
     # Four 16-bit coordinates, flags, then a length-prefixed NUL-terminated label.
     label_start = start + 10
     length = data[start + 9]
     terminator = label_start + length - 1
-    pins = b"\x02" if revision == 53 else b"\x02\0\0\0"
+    pins = pin_count.to_bytes(1 if revision == 53 else 4, "little")
     identity = terminator + 3 + len(pins)
     if (not 2 <= length <= 33 or data[terminator] != 0
             or data[terminator + 3:identity] != pins):
@@ -174,9 +166,9 @@ def inspect(data: bytes) -> dict[str, Component]:
             for name in list(parts):
                 label = name.partition("@")[0].lower().encode("ascii")
                 if references[label] != 1:
-                    if parts[name].unit in ("ohm", "F", "H"):
+                    if "@" not in name and parts[name].unit in ("ohm", "F", "H"):
                         raise ValueError("Ambiguous component reference. Use a schematic with unique labels.")
-                    # Duplicate sources must never become editable or block unrelated passive edits.
+                    # Omit ambiguous sources and models without blocking unrelated passive edits.
                     del parts[name]
             return parts
         if 0x200 < tag < 0x300 and length >= 12:
@@ -192,6 +184,11 @@ def inspect(data: bytes) -> dict[str, Component]:
         elif (tag in _DC or tag in _GENERATORS) and revision in _REVISIONS:
             for part in _source(data, start, cursor, tag, revision):
                 parts[part.reference] = part
+        elif tag in model_fields.PINS and revision in _REVISIONS and length >= 12 and data[start + 9] > 1:
+            name, footprint = _header(data, start, cursor, revision, model_fields.PINS[tag])
+            if re.fullmatch(_LABEL, name):
+                for part in model_fields.read(data, start, cursor, footprint, tag, revision, name):
+                    parts[part.reference] = part
     raise ValueError("Schematic exceeds the record limit.")
 
 
@@ -211,38 +208,49 @@ class Snapshot:
         data = files.read_file(path, files.SCHEMATIC_BYTES)
         return cls(source, data, inspect(data), hashlib.sha256(data).hexdigest())
 
-    def check(self, changes: dict[str, Setting]) -> None:
-        """Check units and ranges against the complete set of proposed field values."""
+    def check(self, changes: dict[str, Setting]) -> dict[int, tuple[int, bytes]]:
+        """Validate all changes and return bounded binary and text patches or raise ValueError."""
         for reference, setting in changes.items():
             if reference not in self.parts:
                 raise ValueError(f"Unknown or unsupported field {reference}. Check tina_list_components.")
             if setting.unit != self.parts[reference].unit:
                 raise ValueError(f"Expected {self.parts[reference].unit} for {reference}.")
-            _check_value(reference, setting.unit, setting.value)
             label, _, parameter = reference.partition("@")
+            if self.parts[reference].model is not None:
+                model_fields.validate(parameter, setting.value)
+                continue
+            _check_value(reference, setting.unit, setting.value)
             edge, frequency = f"{label}@edge", f"{label}@frequency"
             if parameter in ("frequency", "edge") and edge in self.parts:
                 seconds = changes.get(edge, self.parts[edge]).value
                 hz = changes.get(frequency, self.parts[frequency]).value
                 if seconds * hz > 0.5:
                     raise ValueError(f"{edge} must fit within half a period.")
+        edits = ((self.parts[key], change.value) for key, change in changes.items())
+        return model_fields.patches(self.data, edits, files.SCHEMATIC_BYTES)
 
     def write(self, root: Path, filename: str, changes: dict[str, Setting]) -> dict:
         """Create a new verified schematic, preserving the source and every other byte."""
         target = files.workspace_file(root, filename, files.SCHEMATICS)
-        self.check(changes)
-        output = bytearray(self.data)
-        for reference, setting in changes.items():
-            _NUMBER.pack_into(output, self.parts[reference].offset, setting.value)
+        patches = self.check(changes)
+        output = bytearray()
+        cursor = 0
+        for pos, (size, replacement) in sorted(patches.items()):
+            output.extend(self.data[cursor:pos])
+            output.extend(replacement)
+            cursor = pos + size
+        output.extend(self.data[cursor:])
         data = bytes(output)
         checked = inspect(data)
+        if checked.keys() != self.parts.keys():
+            raise ValueError("Edited schematic has a different set of fields.")
         for name, part in self.parts.items():
             expected = changes[name].value if name in changes else part.value
-            if checked[name].value != expected:
+            if (checked[name].value, checked[name].unit, checked[name].model) != (expected, part.unit, part.model):
                 raise ValueError("Schematic verification failed before writing.")
         info = files.create_file(target, data)
         return {**info, "filename": filename, "sha256": hashlib.sha256(data).hexdigest(),
                 "source": self.source, "source_sha256": self.sha256, "changes": {
-                    name: {"previous": self.parts[name].value, **setting.model_dump()}
+                    name: {"previous": self.parts[name].value, **setting.model_dump(), **self.parts[name].metadata()}
                     for name, setting in changes.items()
                 }}

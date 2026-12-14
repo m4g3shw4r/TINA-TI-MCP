@@ -50,6 +50,32 @@ def source_record(label, tag, level, signal=b"", version=66):
                   + tail + b"\0\x01\0\0")
 
 
+def model_record(label, tag, pins, descriptor, body):
+    """Frame a synthetic revision 57 device independently of the model reader."""
+    def string(value):
+        return bytes([len(value) + 1]) + value + b"\0"
+
+    header = (bytes(9) + string(label.encode()) + bytes(2) + struct.pack("<I", pins)
+              + string(b"0123456720260101000000") + string(b"") + bytes(51) + b"\x01")
+    return record(tag, 57, header + string(b"Demo") + string(descriptor) + body)
+
+
+def card(*lines, tag=0x218, label="D1"):
+    """Wrap one embedded SPICE card with byte-length lines and vendor metadata."""
+    diode = tag in (0x218, 0x241)
+    body = b"\x01" + struct.pack("<I", len(lines))
+    for line in lines:
+        body += bytes([len(line) + 1]) + line + bytes(5)
+    body += b"\x04Mfr\0" + bytes(36 if diode else 49)
+    return model_record(label, tag, 2 if diode else 3, b"Standard" if diode else b"SPICE-BJT (3F5)", body)
+
+
+def opamp(offset):
+    """Create a standard five-pin op-amp with a 20-double parameter block."""
+    values = struct.pack("<20d", 200000, 1e13, 75, 13e6, 15, 9450000, offset, *([0] * 13))
+    return model_record("OP1", 0x256, 5, b"Standard", b"\0\x01\xa0\0" + values + bytes(20))
+
+
 def circuit(*records):
     """Keep an unrelated opaque record in every fixture to check preservation."""
     return (b"OBSS\x1a\x01" + bytes(5) + record(2, 0, b"\x14Circuit Description\0\x06V1.10\0")
@@ -116,6 +142,84 @@ class SchematicFiles(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ToolError, "R9"):
             await self.call("tina_prepare_component_sweep", plan=plan)
         self.assertEqual(list(self.root.iterdir()), [self.source])
+
+    async def test_model_edits_resize_multiple_lines_and_preserve_following_fields(self):
+        def design(current, resistance, capacitance, gain, offset, load):
+            return circuit(card(b".model demo D (Is=" + current + b" Rs=" + resistance,
+                                b"+ CJO=" + capacitance + b" TT=0)"),
+                           card(b".MODEL Demo NPN BF=" + gain + b" IS=56.7f", tag=0x258, label="T4"),
+                           opamp(offset), passive(value=load))
+
+        original = design(b"1p", b"22.4M", b"3.6PF", b"367", 0.005, 1000)
+        self.source.write_bytes(original)
+        result = await self.call("tina_list_components", filename=self.source.name)
+        fields = {item["reference"]: item for item in result["components"]}
+        self.assertEqual(fields["D1@RS"]["value"], 0.0224)
+        self.assertEqual(fields["T4@IS"]["value"], 56.7e-15)
+        self.assertEqual(fields["OP1@SR"]["unit"], "V/s")
+        self.assertEqual(fields["T4@BF"]["model"], "Demo")
+        changes = {"D1@IS": {"unit": "A", "value": 2.5e-12}, "D1@RS": {"unit": "ohm", "value": 0},
+                   "D1@CJO": {"unit": "F", "value": 0}, "T4@BF": {"unit": "1", "value": 90},
+                   "OP1@VOS": {"unit": "V", "value": -0.001}, "R1": {"unit": "ohm", "value": 2200}}
+        report = await self.call("tina_edit_components", source=self.source.name,
+                                 filename="edited.tsc", changes=changes)
+        self.assertEqual(report["changes"]["D1@CJO"]["previous"], 3.6e-12)
+        self.assertEqual((self.root / "edited.tsc").read_bytes(),
+                         design(b"2.5e-12", b"0", b"0", b"90", -0.001, 2200))
+        self.assertEqual(self.source.read_bytes(), original)
+
+    async def test_model_sweep_preflights_last_line_length_before_creating_copies(self):
+        self.source.write_bytes(circuit(card(b".MODEL Demo D IS=1".ljust(254))))
+        plan = {**SWEEP, "component_axes": {"D1@IS": {"unit": "A", "values": [1, 1e-10]}}}
+        with self.assertRaisesRegex(ToolError, "254"):
+            await self.call("tina_prepare_component_sweep", plan=plan)
+        self.assertEqual(list(self.root.iterdir()), [self.source])
+
+    async def test_model_grid_combines_diode_and_opamp_edits(self):
+        self.source.write_bytes(circuit(card(b".MODEL Demo D N=1", tag=0x241), opamp(0.005)))
+        plan = {**SWEEP, "component_axes": {"D1@N": {"unit": "1", "values": [1, 1.5]},
+                                           "OP1@VOS": {"unit": "V", "values": [-0.001, 0]}}}
+        result = await self.call("tina_prepare_component_sweep", plan=plan)
+        files = [Path(run["schematic"]["path"]).read_bytes() for run in result["runs"]]
+        self.assertEqual(files, [circuit(card(b".MODEL Demo D N=" + n, tag=0x241), opamp(offset))
+                                 for n in (b"1", b"1.5") for offset in (-0.001, 0)])
+
+    async def test_model_units_and_ranges_are_checked_before_writing(self):
+        self.source.write_bytes(circuit(card(b".MODEL Demo D RS=1 IS=2p"), opamp(0)))
+        for key, unit, value in [("IS", "V", 1), ("IS", "A", 0), ("RS", "ohm", -1),
+                                 ("N", "1", 1), ("AOL", "1", 0), ("SR", "V/s", -10)]:
+            reference = ("OP1@" if key in ("SR", "AOL") else "D1@") + key
+            with self.subTest(key=key), self.assertRaises(ToolError):
+                await self.call("tina_edit_components", source=self.source.name, filename="bad.tsc",
+                                changes={reference: {"unit": unit, "value": value}})
+        self.assertEqual(list(self.root.iterdir()), [self.source])
+
+    def test_unsupported_and_ambiguous_model_cards_are_never_partial_edits(self):
+        for raw in (b".MODEL Different D IS=1p", b".MODEL Demo NPN IS=1p", b".MODEL Demo D (IS=1p",
+                    b".MODEL Demo D IS=1p is=2p", b".MODEL Demo D IS=1p RS={temp}",
+                    b".MODEL Demo D IS=1p .include test"):
+            with self.subTest(raw=raw):
+                self.assertEqual(list(schematic.inspect(circuit(card(raw), passive()))), ["R1"])
+        duplicate = card(b".MODEL Demo D RS=2")
+        self.assertEqual(schematic.inspect(circuit(duplicate, duplicate)), {})
+
+    def test_binary_transistor_fields_require_known_block_and_trailer(self):
+        for tag, descriptor, size, tail, field in [
+            (0x258, b"SPICE-BJT", 304, 48, "IS"), (0x259, b"SPICE-BJT", 304, 48, "IS"),
+            (0x25A, b"Spice Level-3", 280, 152, "VTO"),
+        ]:
+            body = struct.pack("<BBHdd", 0, 1, size, 0.25, 0.5) + bytes(size - 16 + tail)
+            part = model_record("T1", tag, 3, descriptor, body)
+            self.assertEqual(schematic.inspect(circuit(part))["T1@" + field].value, 0.25)
+            bad = model_record("T1", tag, 3, descriptor, body[:-1])
+            self.assertEqual(schematic.inspect(circuit(bad)), {})
+
+    def test_malformed_model_line_framing_and_nonfinite_values_fail_closed(self):
+        part = card(b".MODEL Demo D IS=1p")
+        for bad in (part.replace(b"1p\0", b"1px"), card(b".MODEL Demo D IS=1e999"),
+                    card(b".MODEL Demo D TT=1e-999"), opamp(float("nan"))):
+            with self.assertRaises(ValueError):
+                schematic.inspect(circuit(bad))
 
     async def test_edit_dc_and_signal_values_preserves_all_other_bytes(self):
         def design(voltage, current, offset, amplitude, frequency, phase):
@@ -259,6 +363,24 @@ class ComponentRuns(BatchFixture):
         if hwnd == self.ok and self.field == "IS1":
             # Synthetic load voltage across 1 kohm, using the actual opened variant.
             self.samples = f"Time\tV\n0\t0\n0.002\t{self.opened[-1] * 1000}\n".encode()
+        if hwnd == self.ok and self.field == "T1@BF":
+            # Synthetic collector current at 1 mA base drive.
+            self.samples = f"Time\tA\n0\t0\n0.002\t{self.opened[-1] / 1000}\n".encode()
+
+    async def test_model_sweep_collects_and_compares_each_opened_variant(self):
+        self.field = "T1@BF"
+        data = circuit(card(b".MODEL Demo PNP (BF=250)", tag=0x259, label="T1"))
+        (self.root / "input.tsc").write_bytes(data)
+        gains = [250, 500, 125]
+        plan = {**SWEEP, "component_axes": {self.field: {"unit": "1", "values": gains}}}
+        report = await self.execute(plan)
+        self.assertEqual(report["status"], "completed", report.get("failure"))
+        self.assertEqual(self.opened, gains)
+        runs = report["runs"]
+        self.assertEqual([run["metrics"][0]["delta_max"] for run in runs], [0, 0.25, -0.125])
+        self.assertEqual([run["schematic"]["changes"][self.field]["value"] for run in runs], gains)
+        self.assertEqual(runs[1]["schematic"]["changes"][self.field]["model"], "Demo")
+        self.assertEqual((self.root / "input.tsc").read_bytes(), data)
 
     async def test_source_sweep_compares_exports_against_first_variant(self):
         self.field = "IS1"
