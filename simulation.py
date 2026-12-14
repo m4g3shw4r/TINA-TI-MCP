@@ -12,7 +12,9 @@ import win32process
 
 import desktop
 import diagram_export
+import settings_dialog
 from desktop import Analysis, WindowKind
+from parameters import Parameters, validate
 
 # QSMANUAL.PDF pp. 51–55 show DC result1, AC Ampl2 and TR result1.
 _PLOTS = {
@@ -42,8 +44,8 @@ def _verify_editor(hwnd: int, exe: Path, editor_id: str) -> None:
         raise ValueError("Editor changed during analysis. Check the circuit and tina_status.")
 
 
-def _confirm(editor: int, dialog: int, expected: str) -> None:
-    """Submit current settings once, only in the expected editor-owned modal."""
+def _ok_button(editor: int, dialog: int, expected: str) -> int:
+    """Verify the expected editor-owned modal and return its unique OK button."""
     if gui.GetWindow(dialog, con.GW_OWNER) != editor or gui.IsWindowEnabled(editor):
         raise ValueError("Cannot verify the settings dialog owner. Inspect TINA manually.")
     buttons = {"ok": [], "cancel": []}
@@ -61,7 +63,7 @@ def _confirm(editor: int, dialog: int, expected: str) -> None:
             or gui.GetWindowText(dialog).strip().casefold() != expected
             or not gui.IsWindowEnabled(dialog) or gui.GetWindow(dialog, con.GW_OWNER) != editor):
         raise ValueError("Unrecognized analysis controls. Check settings manually in TINA.")
-    gui.PostMessage(buttons["ok"][0], con.BM_CLICK, 0, 0)
+    return buttons["ok"][0]
 
 
 def _candidate(windows: dict[int, str], analysis: Analysis, kind: WindowKind,
@@ -100,7 +102,8 @@ def _settings(windows: dict[int, str], expected: str | None, kind: WindowKind) -
 
 
 async def _wait(exe: Path, editor: int, request: dict[str, str], analysis: Analysis,
-                thread: tuple[int, int], before: dict[int, str], deadline: float) -> tuple[WindowKind, str, bool]:
+                thread: tuple[int, int], before: dict[int, str], deadline: float,
+                parameters: Parameters | None) -> tuple[WindowKind, str, bool]:
     """Wait for two matching observations of a fresh enabled result within the deadline."""
     kind = WindowKind.DC_TABLE if analysis == Analysis.DC_TABLE else WindowKind.DIAGRAM
     identify = desktop.dc_window if kind == WindowKind.DC_TABLE else desktop.diagram_window
@@ -119,10 +122,18 @@ async def _wait(exe: Path, editor: int, request: dict[str, str], analysis: Analy
             if candidate or (confirmed is not None and confirmed != settings):
                 raise ValueError("Result or extra dialog appeared during setup. Check the active circuit.")
             if confirmed is None and gui.IsWindowEnabled(settings):
-                _confirm(editor, settings, expected)
+                button = _ok_button(editor, settings, expected)
+                if parameters is not None:
+                    settings_dialog.apply(settings, parameters)
+                    _verify_editor(editor, exe, request["editor_id"])
+                    if time.monotonic() >= deadline or _ok_button(editor, settings, expected) != button:
+                        raise ValueError("Settings expired or changed. Check TINA before retrying.")
+                gui.PostMessage(button, con.BM_CLICK, 0, 0)
                 confirmed = settings
             previous = None
             continue
+        if candidate and parameters is not None and confirmed is None:
+            raise ValueError("No settings dialog appeared. Requested parameters were not applied.")
         result = identify(candidate, exe) if candidate else None
         if result and result["title"] != fresh[candidate]:
             raise ValueError("Result title changed during discovery. Check tina_status.")
@@ -132,8 +143,9 @@ async def _wait(exe: Path, editor: int, request: dict[str, str], analysis: Analy
 
 
 async def run(exe: Path, root: Path, editor_id: str, analysis: Analysis, timeout_seconds: int,
-              offset: int, limit: int) -> dict[str, object]:
-    """Run with current settings and return a parsed page or raise ValueError without retrying."""
+              offset: int, limit: int, *, parameters: Parameters | None = None) -> dict[str, object]:
+    """Validate options before dispatch, then return one parsed page or fail without retrying."""
+    applied = validate(analysis, parameters) if parameters is not None else None
     try:
         editor = desktop.selected_editor(exe, editor_id)
         thread = win32process.GetWindowThreadProcessId(editor)
@@ -143,11 +155,12 @@ async def run(exe: Path, root: Path, editor_id: str, analysis: Analysis, timeout
             raise ValueError("Cannot isolate the editor. Use one editor per TINA UI thread.")
         request = desktop.request(exe, editor_id, analysis)
         kind, result_id, confirmed = await _wait(
-            exe, editor, request, analysis, thread, before, time.monotonic() + timeout_seconds,
+            exe, editor, request, analysis, thread, before, time.monotonic() + timeout_seconds, parameters,
         )
         _verify_editor(editor, exe, editor_id)
         result = await diagram_export.extract(exe, root, result_id, offset, limit, kind=kind)
     except pywintypes.error as exc:
         raise ValueError("Windows could not verify the analysis windows. Inspect TINA before retrying.") from exc
     return {**result, "editor_id": editor_id, "editor_title": request["title"],
-            "analysis": analysis.value, "status": "extracted", "settings_confirmed": confirmed}
+            "analysis": analysis.value, "status": "extracted", "settings_confirmed": confirmed,
+            "applied_parameters": applied}

@@ -2,7 +2,7 @@
 
 This local [MCP](https://py.sdk.modelcontextprotocol.io/) server helps prepare circuits and read numeric simulation exports. It uses stdio. The client starts it on demand and closes it on disconnect. It never launches TINA, contacts hardware, opens network ports, or edits an existing circuit.
 
-**Default mode is offline.** It reads installed examples and version information from disk. Experimental desktop mode can run an analysis in an open TINA-TI 9 editor, submit the current settings and return the exported readings in one MCP call. Live TINA compatibility remains unverified.
+**Default mode is offline.** It validates analysis parameters and reads installed examples and version information from disk. Experimental desktop mode can configure and run an analysis in an open TINA-TI 9 editor and return the exported readings in one MCP call. Live TINA compatibility remains unverified.
 
 ## Connect
 
@@ -40,6 +40,7 @@ Open the copy yourself in TINA-TI. Select an analysis and export a numeric trace
 | `tina_read_netlist` | Reads UTF-8 or ASCII .cir, .lib or .mod text up to 64 KiB by `filename`. |
 | `tina_read_results` | Reads a .txt, .csv or .tsv `filename` up to 8 MiB. Returns columns, rows, row count and full-table extrema. |
 | `tina_read_dc_table` | Reads a saved .txt or .tsv operating point up to 8 MiB. Returns signed readings and counts by kind. |
+| `tina_validate_parameters` | Checks `analysis` and `parameters` offline and returns normalized inputs without touching TINA. |
 
 Listing and results take a zero-based `offset` and a `limit` of 1 to 100, default 25. The catalog scans at most 10,000 entries. Workspace names are plain filenames up to 180 characters. No subdirectories, links or overwrites. Atomic creation requires hard-link support, such as NTFS.
 
@@ -60,6 +61,50 @@ The installed `TINA.CHM` topic **Analysis → DC Analysis → Table of DC Result
 
 Use one reading per line with a label, whitespace or a separator (`=`, `:`, `;`), and a number. Decimal points, decimal commas and scientific notation are supported. Unit prefixes are case-sensitive, with `m` for milli and `M` for mega. Use UTF-8, BOM-marked UTF-16 or Windows-1252. Keep lines within 4,096 characters. Malformed readings or incompatible units fail the entire request with a line number.
 
+## Configure analysis parameters
+
+Pass any of the following JSON objects as arguments to `tina_validate_parameters`. For a desktop run, add the verified `editor_id` from `tina_status` to the same object and call `tina_run_analysis`. Offline validation checks the input schema and ranges. It cannot check whether the circuit contains a named source or the installed dialog supports a control.
+
+**DC sweep** uses the selected input's base units, such as volts, amperes or ohms. Both ascending and descending sweeps are supported. The endpoints must differ. Optional `input_name` must match a selectable input exactly. Optional `hysteresis` requests a return sweep when true.
+
+```json
+{
+  "analysis": "dc_sweep",
+  "parameters": {
+    "input_name": "VG1", "start_value": -7.5, "end_value": 7.5,
+    "points": 201, "hysteresis": false
+  }
+}
+```
+
+**AC transfer** requires positive, increasing frequencies in hertz. Optional `spacing` accepts `linear` or `logarithmic`. Optional `diagram` selects one plot and clears the others. Choices are `amplitude`, `phase`, `amplitude_phase`, `nyquist` and `group_delay`.
+
+```json
+{
+  "analysis": "ac_transfer",
+  "parameters": {
+    "start_hz": 10, "end_hz": 1000000, "points": 501,
+    "spacing": "logarithmic", "diagram": "amplitude_phase"
+  }
+}
+```
+
+**Transient** uses seconds. Simulation starts at zero. The optional display start defaults to zero and must be nonnegative and less than `end_seconds`. Optional `initial_conditions` accepts `operating_point`, `use_initial_conditions` or `zero`. Optional `integration_method` accepts `euler` or `gear`. Optional `draw_excitation` controls display of the input waveform.
+
+```json
+{
+  "analysis": "transient",
+  "parameters": {
+    "start_seconds": 0, "end_seconds": 0.002,
+    "initial_conditions": "zero", "draw_excitation": true, "integration_method": "gear"
+  }
+}
+```
+
+Use finite JSON numbers without unit suffixes. Both sweeps require an integer `points` count including both endpoints. The server accepts 2 to 100,000 points to bound requested work. TINA can impose its own limits. The installed `TINA.CHM` topics **Transfer Characteristic**, **AC Transfer** and **Transient Analysis** describe these settings.
+
+Omit `parameters` to keep TINA's current settings. DC operating-point tables take no parameters. When supplying an object, omitted switches and selectors retain their prior state. TINA may remember changes for future runs, including the selected DC input. The server never saves the schematic.
+
 ## Experimental Windows analysis and extraction
 
 Only use a trusted, disposable schematic. Add `'--desktop'` to the server argument list and reconnect when ready. Remove the flag and reconnect to disable desktop access. No tool launches TINA or opens a circuit. Desktop actions can open dialogs and change focus.
@@ -77,11 +122,11 @@ Open the schematic in the English TINA-TI 9 editor. Check the active tab, settin
 | `ac_transfer` | AC plot | Samples and extrema for the active page |
 | `transient` | TR or transient plot | Samples and extrema |
 
-`tina_run_analysis` posts one analysis command. It can press OK once in a recognized settings dialog owned by the editor. The dialog captions follow the installed `QSMANUAL.PDF`, pages 51, 52 and 55. The tool leaves all values as configured. Use the separate tools below if you want to adjust or confirm settings yourself.
+`tina_run_analysis` posts one analysis command. It can press OK once in a recognized settings dialog owned by the editor. The adapter identifies numeric rows by count and vertical order in one aligned column, following the installed `QSMANUAL.PDF`, pages 51, 52 and 55. It identifies switches by their English captions. It reads back requested values before submitting. If the dialog is missing, the layout is unsupported, or readback differs, the tool stops. Changes already made may remain in the dialog. Inspect TINA before continuing. Use the separate tools below if you want to adjust or confirm settings yourself.
 
 The server records visible windows before dispatch. It requires one matching new result in the editor's process and UI thread, with the same identity on two successive checks. Leave the circuit and windows unchanged during the run. A window identity cannot prove which simulation produced its contents. A plot reused in an already visible window is skipped, even if its title changes. Multiple matching results or unexpected prompts can prevent automatic selection.
 
-The response includes `status` set to `extracted`, the editor ID and title, analysis, result ID and title, filename and parsed data. `settings_confirmed` indicates whether the tool submitted a dialog. Check simulation validity separately. Use `offset` and `limit` for the returned page. Retrieve additional pages from the saved file without rerunning the simulation.
+The response includes `status` set to `extracted`, the editor ID and title, analysis, result ID and title, filename and parsed data. `settings_confirmed` indicates whether the tool submitted a dialog. `applied_parameters` contains the normalized fields verified before submission, or `null` when using existing settings. Check simulation validity separately. Use `offset` and `limit` for the returned page. Retrieve additional pages from the saved file without rerunning the simulation.
 
 `timeout_seconds` controls the post-dispatch wait for a result, from 1 to 40 seconds, default 30. Export has a separate 15-second wait. Allow at least 60 seconds on the MCP client for both waits and processing. Only one desktop action can run at a time per server. Cancellation stops further automation but cannot undo a posted command or stop TINA's solver. After cancellation, timeout or an error, inspect TINA and `tina_status` before retrying. If TINA reused a window, verify its contents and use the separate extraction tool.
 

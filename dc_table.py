@@ -14,8 +14,8 @@ _KINDS = {
     "I_": ("component_current", "A"),
 }
 # SI prefix exponents. Legacy Windows exports can encode the micro sign as 0xB5.
-_PREFIX = {"f": -15, "p": -12, "n": -9, "u": -6, "µ": -6, "μ": -6, "m": -3,
-           "": 0, "k": 3, "K": 3, "M": 6, "Meg": 6, "G": 9, "T": 12}
+PREFIX_EXPONENTS = {"f": -15, "p": -12, "n": -9, "u": -6, "µ": -6, "μ": -6, "m": -3,
+                    "": 0, "k": 3, "K": 3, "M": 6, "Meg": 6, "G": 9, "T": 12}
 _HEADERS = {
     "voltages/currents", "table of dc results", "dc results", "dc operating point",
     "outputs", "nodal voltages", "currents", "other voltages",
@@ -55,12 +55,12 @@ def _reading(line: str, number: int) -> Reading:
     suffix = (match["unit"] or "").strip("[]")
     unit = suffix[-1:] or expected
     prefix = suffix[:-1]
-    if unit not in {"V", "A"} or prefix not in _PREFIX or (expected and unit != expected):
+    if unit not in {"V", "A"} or prefix not in PREFIX_EXPONENTS or (expected and unit != expected):
         raise ValueError(f"Missing, conflicting or unsupported DC unit on line {number}.")
     mantissa, _, exponent = match["number"].lower().replace(",", ".").partition("e")
     if len(exponent) > 5:
         raise ValueError(f"Invalid DC exponent on line {number}.")
-    value = float(f"{mantissa}e{int(exponent or '0') + _PREFIX[prefix]}")
+    value = float(f"{mantissa}e{int(exponent or '0') + PREFIX_EXPONENTS[prefix]}")
     if not math.isfinite(value) or (value == 0 and any(c in "123456789" for c in mantissa)):
         raise ValueError(f"DC value out of range on line {number}.")
     return {"label": label, "kind": kind, "display": match["display"], "value": value, "unit": unit}

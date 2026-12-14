@@ -17,7 +17,7 @@ if sys.platform == "win32":
 EDITOR = {"editor_id": "e" * 24, "title": "Demo - Schematic Editor"}
 
 
-class Simulation(ExportFixture):
+class SimulationFixture(ExportFixture):
     """Model a new settings window, result window, Save dialog and complete file."""
 
     def setUp(self):
@@ -109,6 +109,11 @@ class Simulation(ExportFixture):
         self.assertEqual((self.root / data["filename"]).read_bytes(), self.samples)
         self.assertEqual([call.args[0] for call in self.post.call_args_list],
                          [self.editor, self.ok, self.owner, self.button])
+        self.assertEqual(data["applied_parameters"], self.inputs.get("parameters"))
+
+
+class Simulation(SimulationFixture):
+    """Exercise unconfigured runs and result identification."""
 
     async def test_transient(self):
         await self.check_plot("transient", 201, "Transient Analysis", "Demo - TR result1")

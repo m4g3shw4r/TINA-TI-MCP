@@ -16,6 +16,7 @@ from pydantic import Field
 
 import desktop
 import files
+from parameters import Parameters, validate
 from dc_table import parse_dc_table
 from results import summarize
 
@@ -145,6 +146,14 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
         path = files.workspace_file(root, filename, {".txt", ".tsv"})
         return parse_dc_table(files.read_file(path, files.EXPORT_BYTES), offset, limit)
 
+    @server.tool(annotations=READ)
+    @_report_errors
+    def tina_validate_parameters(
+        analysis: Literal["dc_sweep", "ac_transfer", "transient"], parameters: Parameters,
+    ) -> dict[str, object]:
+        """Validate a tina_run_analysis parameter set offline. Does not check installed controls or inputs."""
+        return {"analysis": analysis, "parameters": validate(desktop.Analysis(analysis), parameters)}
+
     if enable_desktop and exe:
         import diagram_export
         import simulation
@@ -168,14 +177,17 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
             editor_id: EditorId, analysis: desktop.Analysis,
             timeout_seconds: Annotated[int, Field(ge=1, le=40, strict=True)] = 30,
             offset: Offset = 0, limit: Limit = 25,
+            parameters: Parameters | None = None,
         ) -> dict[str, object]:
-            """Run once with TINA's current settings, accept a matching setup dialog and export a new result.
+            """Run once with optional DC sweep, AC transfer or transient parameters and export a new result.
 
+            Omit parameters for current settings or DC tables. Values may persist in TINA.
             Verify the editor first. The analysis timeout excludes the separate 15-second export wait.
             Do not automatically retry after an error. Inspect TINA for pending dialogs or reused results.
             """
             with desktop_action():
-                return await simulation.run(exe, root, editor_id, analysis, timeout_seconds, offset, limit)
+                return await simulation.run(exe, root, editor_id, analysis, timeout_seconds, offset, limit,
+                                            parameters=parameters)
 
         @server.tool(annotations=DESKTOP_ACTION)
         async def tina_extract_dc_table(

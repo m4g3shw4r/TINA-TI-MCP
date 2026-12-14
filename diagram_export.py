@@ -40,23 +40,23 @@ def _export_command(menu: int) -> tuple[int, bool]:
     return item.wID, specific
 
 
-def _send(hwnd: int, message: int, size: int, buffer: ctypes.Array) -> int:
-    """Pass a UTF-16 buffer via a bounded, marshalled Windows text message."""
+def send_control(hwnd: int, message: int, wparam: int = 0, lparam: ctypes.Array | int = 0) -> int:
+    """Send a bounded Windows control message, raising ValueError on timeout or failure."""
     send = ctypes.WinDLL("user32", use_last_error=True).SendMessageTimeoutW
     send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p,
                      wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
     send.restype = wintypes.LPARAM
     result = ctypes.c_size_t()
-    if not send(hwnd, message, size, buffer, con.SMTO_ABORTIFHUNG | con.SMTO_BLOCK,
+    if not send(hwnd, message, wparam, lparam, con.SMTO_ABORTIFHUNG | con.SMTO_BLOCK,
                 MESSAGE_TIMEOUT_MS, ctypes.byref(result)):
         raise ValueError("TINA dialog did not respond. Inspect it before retrying.")
-    return result.value
+    return ctypes.c_ssize_t(result.value).value
 
 
 def control_text(hwnd: int) -> str:
     """Read a short dialog field, rejecting truncation."""
     buffer = ctypes.create_unicode_buffer(512)
-    if _send(hwnd, con.WM_GETTEXT, len(buffer), buffer) >= len(buffer) - 1:
+    if send_control(hwnd, con.WM_GETTEXT, len(buffer), buffer) >= len(buffer) - 1:
         raise ValueError("Unexpectedly long dialog field. Inspect the export manually.")
     return buffer.value
 
@@ -129,7 +129,7 @@ def _controls(dialog: int, explicit_text: bool) -> tuple[int, int]:
 def _save(owner: int, dialog: int, path: Path, explicit_text: bool) -> None:
     """Set and verify only the generated path. Never approve replacement prompts."""
     edit, button = _controls(dialog, explicit_text)
-    if not _send(edit, con.WM_SETTEXT, 0, ctypes.create_unicode_buffer(str(path))):
+    if not send_control(edit, con.WM_SETTEXT, 0, ctypes.create_unicode_buffer(str(path))):
         raise ValueError("TINA refused the generated filename.")
     if (_dialogs(owner) != [dialog] or _controls(dialog, explicit_text) != (edit, button)
             or control_text(edit) != str(path) or path.exists() or path.is_symlink() or path.is_junction()):

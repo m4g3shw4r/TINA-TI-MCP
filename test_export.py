@@ -67,7 +67,7 @@ class ExportFixture(unittest.IsolatedAsyncioTestCase):
                   side_effect=lambda h, cb, arg: [cb(child, arg) for child in (self.edit, self.button)])
         self.mock(export.win32process, "GetWindowThreadProcessId", return_value=(111, 222))
         self.post = self.mock(gui, "PostMessage", side_effect=self.dispatch)
-        self.mock(export, "_send", side_effect=self.message)
+        self.mock(export, "send_control", side_effect=self.message)
         self.mock(export, "POLL_SECONDS", new=0)
         self.server = build_server(self.root, self.root, True)
 

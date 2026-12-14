@@ -40,7 +40,7 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                 tools = {tool.name for tool in (await client.list_tools()).tools}
                 self.assertEqual(tools, {"tina_status", "tina_list_files", "tina_copy_example",
                                          "tina_create_netlist", "tina_read_netlist", "tina_read_results",
-                                         "tina_read_dc_table"})
+                                         "tina_read_dc_table", "tina_validate_parameters"})
 
                 async def call(tool, **arguments):
                     result = await client.call_tool(tool, arguments)
@@ -50,6 +50,12 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
 
                 self.assertFalse((await call("tina_status"))["desktop_enabled"])
                 self.assertEqual((await call("tina_status"))["dc_tables"], [])
+                sweep = {"start_value": 5, "end_value": -5, "points": 101, "hysteresis": True}
+                checked = await call("tina_validate_parameters", analysis="dc_sweep", parameters=sweep)
+                self.assertEqual(checked, {"analysis": "dc_sweep", "parameters": sweep})
+                transient = await call("tina_validate_parameters", analysis="transient",
+                                       parameters={"end_seconds": 1e-6})
+                self.assertEqual(transient["parameters"], {"start_seconds": 0, "end_seconds": 1e-6})
                 point = await call("tina_read_dc_table", filename="point.tsv", offset=1, limit=1)
                 self.assertEqual(point["row_count"], 2)
                 self.assertEqual(point["rows"], [{"label": "I_R1[1,0]", "kind": "component_current",
@@ -67,6 +73,7 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                     "column": "Voltage", "min": -4, "min_at_x": 1, "max": 3, "max_at_x": 0,
                 })
                 for tool, args, reason in [
+                    ("tina_validate_parameters", {"analysis": "ac_transfer", "parameters": sweep}, "match"),
                     ("tina_create_netlist", {"filename": "new.cir", "text": DECK + "\n"}, "already exists"),
                     ("tina_read_results", {"filename": "../trace.txt"}, "plain filename"),
                     ("tina_read_dc_table", {"filename": "../point.tsv"}, "plain filename"),
