@@ -2,7 +2,7 @@
 
 This local [MCP](https://py.sdk.modelcontextprotocol.io/) server helps prepare circuits and read numeric simulation exports. It uses stdio. The client starts it on demand and closes it on disconnect. It never launches TINA, contacts hardware, opens network ports, or edits an existing circuit.
 
-**Default mode is offline.** It reads installed examples and version information from disk. Experimental desktop mode can request an analysis in an open TINA-TI 9 editor and automatically export and read a selected diagram. You still confirm simulation settings and check which result page is active. Live TINA compatibility remains unverified.
+**Default mode is offline.** It reads installed examples and version information from disk. Experimental desktop mode can request an analysis in an open TINA-TI 9 editor and automatically export and read a selected diagram or DC table. You still confirm simulation settings and check which result is active. Live TINA compatibility remains unverified.
 
 ## Connect
 
@@ -39,28 +39,45 @@ Open the copy yourself in TINA-TI. Select an analysis and export a numeric trace
 | `tina_create_netlist` | Provide a new .cir `filename` and ASCII SPICE `text` with title, circuit body and final .END. Maximum 64 KiB after CRLF conversion. |
 | `tina_read_netlist` | Reads UTF-8 or ASCII .cir, .lib or .mod text up to 64 KiB by `filename`. |
 | `tina_read_results` | Reads a .txt, .csv or .tsv `filename` up to 8 MiB. Returns columns, rows, row count and full-table extrema. |
+| `tina_read_dc_table` | Reads a saved .txt or .tsv operating point up to 8 MiB. Returns signed readings and counts by kind. |
 
 Listing and results take a zero-based `offset` and a `limit` of 1 to 100, default 25. The catalog scans at most 10,000 entries. Workspace names are plain filenames up to 180 characters. No subdirectories, links or overwrites. Atomic creation requires hard-link support, such as NTFS.
 
-Use one UTF-8 numeric table with 2 to 32 columns and at most 4,096 characters per line. The first column is the independent variable. An optional header carries names and units. Separate values with tabs, commas, semicolons or whitespace. Decimal commas require tabs or semicolons. Whitespace headers must have one token per column. Remove extra titles, engineering suffixes, mixed tables and thousands separators. The first occurrence wins ties. Values retain source units. No unit conversions or interpolation are performed.
+For `tina_read_results`, use one UTF-8 numeric table with 2 to 32 columns and at most 4,096 characters per line. The first column is the independent variable. An optional header carries names and units. Separate values with tabs, commas, semicolons or whitespace. Decimal commas require tabs or semicolons. Whitespace headers must have one token per column. Remove extra titles, engineering suffixes, mixed tables and thousands separators. The first occurrence wins ties. Values retain source units. No unit conversions or interpolation are performed.
+
+## DC operating points
+
+Use `tina_read_dc_table` on a saved table, even in offline mode. This synthetic example shows the supported format.
+
+```text
+VP_1          5 V
+VP_2          2.5 V
+V_R1[1,2]     2.5 V
+I_VG1[1,0]   -2.5 mA
+```
+
+The installed `TINA.CHM` topic **Analysis → DC Analysis → Table of DC Results** describes the label conventions, filters and text export. The parser identifies `VP_` as node voltage, `V_` as component voltage and `I_` as component current. Omitted units on these labels default to V or A. Other outputs require explicit units. Each row keeps its `label`, `kind` and original `display`. The signed `value` is in the base `unit` of V or A. For example, `-2.5 mA` becomes `-0.0025` A. Counts cover all exported rows, including those outside the requested page.
+
+Use one reading per line with a label, whitespace or a separator (`=`, `:`, `;`), and a number. Decimal points, decimal commas and scientific notation are supported. Unit prefixes are case-sensitive, with `m` for milli and `M` for mega. Use UTF-8, BOM-marked UTF-16 or Windows-1252. Keep lines within 4,096 characters. Malformed readings or incompatible units fail the entire request with a line number.
 
 ## Experimental Windows analysis and extraction
 
-Only use a trusted, disposable schematic. Add `'--desktop'` to the server argument list and reconnect when ready. This registers `tina_request_analysis` and `tina_extract_results`. Remove the flag and reconnect to disable desktop access.
+Only use a trusted, disposable schematic. Add `'--desktop'` to the server argument list and reconnect when ready. This registers `tina_request_analysis`, `tina_extract_results` and `tina_extract_dc_table`. Remove the flag and reconnect to disable desktop access.
 
 1. Open the copy in the English TINA-TI 9 schematic editor. Check the active tab and close modal dialogs.
 2. Call `tina_status`. Confirm the intended title and use its current `editor_id`. Keep the selected tab unchanged. Captions cannot distinguish two tabs with identical titles.
 3. Call `tina_request_analysis` with that ID and one of `dc_table`, `dc_sweep`, `ac_transfer`, or `transient`. The adapter checks executable path, window identity and enabled menu names before posting one Windows command. The application may display a dialog or change focus.
 4. A `queued` reply only confirms dispatch. Inspect the editor before retrying. Confirm settings in TINA and verify the output. If no native menu is available, use the [TI analysis workflow, section 4](https://www.ti.com/lit/ug/sbou052a/sbou052a.pdf#page=7) manually.
 
-5. For a DC sweep, AC or transient plot, select the desired diagram tab and call `tina_status` again. Match the title under `diagrams` and pass its `diagram_id` to `tina_extract_results`. You can also start here with an existing plot. A DC voltage table has no diagram page and still requires manual inspection.
-6. Leave the page and dialog unchanged during export. The response contains `title`, `diagram_id`, `filename` and the same samples and extrema as `tina_read_results`. Use `offset` and `limit` for the first page. For further pages call `tina_read_results` on that filename. Each new extraction creates a separate file.
+**For a DC operating point**, verify the open Voltages/Currents dialog and filters. Call `tina_status` again, find the matching entry in `dc_tables` and pass its `table_id` to `tina_extract_dc_table`. The tool uses the dialog's Save button and returns the readings, title, ID and a new `tina-dc-<random>.txt` filename. Use `tina_read_dc_table` with that filename for further pages. Filters are left unchanged, so absent readings cannot be assumed to be zero. If the table or Save button is unavailable, save a text copy in the workspace manually.
+
+**For a DC sweep, AC or transient plot**, select the desired diagram tab and call `tina_status` again. Match the title under `diagrams` and pass its `diagram_id` to `tina_extract_results`. The response contains `title`, `diagram_id`, `filename` and the same samples and extrema as `tina_read_results`. For further pages call `tina_read_results` on that filename.
 
 The installed TINA 9 help under Diagram Window → File → Export describes text export of the current page. Diagram recognition uses English captions such as `Demo - TR result1` from the installed `QSMANUAL.PDF`, pages 52, 53 and 56. A diagram ID identifies the process, window and caption. It cannot prove the data came from a particular request or detect a change that leaves all three unchanged.
 
-The adapter requires a native File → Export menu and a classic Windows Save dialog owned by the diagram. It checks for a text command or a selected `(*.txt)` format. It never approves replacement prompts. Only one export runs per server. The adapter waits up to 15 seconds for the dialog and matching exclusive reads of a new `tina-<random>.txt` file. Timeout, cancellation or an unsupported dialog can leave a dialog or file behind. Inspect TINA before retrying. If needed, export a supported table manually and use `tina_read_results`.
+Leave the selected result unchanged during export. The adapter requires a native File → Export menu for plots or one enabled Save button for DC tables, followed by a classic Windows Save dialog owned by that window. It rejects conflicting file types and never approves replacement prompts. Only one export runs per server. The adapter waits up to 15 seconds for the dialog and matching exclusive reads of a fresh file. Timeout, cancellation or an unsupported dialog can leave a dialog or file behind. Inspect TINA before retrying.
 
-Run `.\.venv\Scripts\python.exe -B -m unittest test_export -v` for the offline extraction tests. They use private Windows menus, simulated dialogs and temporary files. To verify live compatibility later, compare the sample count, trace names and extrema for the same diagram against a manual text export.
+Run `.\.venv\Scripts\python.exe -B -m unittest test_export test_server.OperatingPoint -v` for the offline extraction tests. They use private Windows menus, simulated dialogs and synthetic files. To verify live compatibility later, compare a real DC export against the dialog with the same filters, checking labels, row count, signs and units. For plots compare sample count, trace names and extrema against a manual export.
 
 ## Trust boundary
 

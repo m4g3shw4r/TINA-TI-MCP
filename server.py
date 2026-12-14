@@ -15,6 +15,7 @@ from pydantic import Field
 
 import desktop
 import files
+from dc_table import parse_dc_table
 from results import summarize
 
 DEFAULT_HOME = Path(r"C:\Program Files (x86)\DesignSoft\Tina 9 - TI")
@@ -77,12 +78,13 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_status() -> dict[str, object]:
-        """Get installation, workspace and mode. Desktop mode lists editors and result diagrams."""
+        """Get installation, workspace and mode. Desktop mode lists editors, diagrams and DC tables."""
         return {
             "workspace": str(root), "tina_home": str(home) if home else None,
             "version": installed, "desktop_enabled": enable_desktop,
             "editors": list(desktop.editors(exe).values()) if enable_desktop and exe else [],
             "diagrams": list(desktop.diagrams(exe).values()) if enable_desktop and exe else [],
+            "dc_tables": list(desktop.dc_tables(exe).values()) if enable_desktop and exe else [],
         }
 
     @server.tool(annotations=READ)
@@ -132,8 +134,28 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
         path = files.workspace_file(root, filename, files.EXPORTS)
         return summarize(files.read_file(path, files.EXPORT_BYTES), offset, limit)
 
+    @server.tool(annotations=READ)
+    @_report_errors
+    def tina_read_dc_table(filename: Name, offset: Offset = 0, limit: Limit = 25) -> dict[str, object]:
+        """Read a saved DC operating-point .txt or .tsv table. Return signed readings in V and A."""
+        path = files.workspace_file(root, filename, {".txt", ".tsv"})
+        return parse_dc_table(files.read_file(path, files.EXPORT_BYTES), offset, limit)
+
     if enable_desktop and exe:
         import diagram_export
+
+        @server.tool(annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,
+        ))
+        async def tina_extract_dc_table(
+            table_id: Annotated[str, Field(pattern="^[a-f0-9]{24}$")],
+            offset: Offset = 0, limit: Limit = 25,
+        ) -> dict[str, object]:
+            """Save a selected DC table and return readings in V and A. Active filters may limit rows."""
+            with _tool_errors():
+                return await diagram_export.extract(
+                    exe, root, table_id, offset, limit, kind=desktop.WindowKind.DC_TABLE,
+                )
 
         @server.tool(annotations=ToolAnnotations(
             read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,

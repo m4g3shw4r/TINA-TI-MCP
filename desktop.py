@@ -24,6 +24,14 @@ class Analysis(StrEnum):
     TRANSIENT = "transient"
 
 
+class WindowKind(StrEnum):
+    """Window roles with distinct identity fields in tina_status."""
+
+    EDITOR = "editor_id"
+    DIAGRAM = "diagram_id"
+    DC_TABLE = "table_id"
+
+
 # TI SBOU052A, section 4. Captions vary slightly between releases.
 _PATHS = {
     Analysis.DC_TABLE: (("dc analysis",), ("table of dc results",)),
@@ -72,16 +80,24 @@ def command_id(menu: int, analysis: Analysis) -> int:
     return item.wID
 
 
-def _window(hwnd: int, exe: Path, *, diagram: bool, allow_disabled: bool = False) -> dict[str, str] | None:
+def _matches_title(title: str, kind: WindowKind) -> bool:
+    """Distinguish DC tables from plots, including captions prefixed by a circuit."""
+    name = title.rsplit(" - ", 1)[-1].strip().casefold()
+    if kind == WindowKind.EDITOR:
+        return "schematic editor" in title.casefold()
+    if name in {"voltages/currents", "voltages / currents", "dc voltages/currents",
+                "table of dc results", "dc results"}:
+        return kind == WindowKind.DC_TABLE
+    # QSMANUAL.PDF pages 52, 53 and 56 show DC result1, AC Ampl2 and TR result1.
+    return kind == WindowKind.DIAGRAM and bool(re.match(r"(?:dc|ac|tr|transient|diagram)\b", name))
+
+
+def _window(hwnd: int, exe: Path, *, kind: WindowKind, allow_disabled: bool = False) -> dict[str, str] | None:
     """Match a visible TINA window. Its own modal save dialog can disable it."""
     if not win32gui.IsWindowVisible(hwnd) or (not allow_disabled and not win32gui.IsWindowEnabled(hwnd)):
         return None
     title = win32gui.GetWindowText(hwnd)
-    # QSMANUAL.PDF pages 52, 53 and 56 show DC result1, AC Ampl2 and TR result1.
-    if diagram:
-        if not re.search(r"(?:^|\s+-\s+)(?:DC|AC|TR|Transient|Diagram)\b[^-]*$", title, re.I):
-            return None
-    elif "schematic editor" not in title.casefold():
+    if not _matches_title(title, kind):
         return None
     _, pid = win32process.GetWindowThreadProcessId(hwnd)
     handle = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -92,26 +108,31 @@ def _window(hwnd: int, exe: Path, *, diagram: bool, allow_disabled: bool = False
     if image != exe:
         return None
     token = hashlib.sha256(f"{pid}/{hwnd}/{title}".encode()).hexdigest()[:24]
-    return {("diagram_id" if diagram else "editor_id"): token, "title": title}
+    return {kind.value: token, "title": title}
 
 
 def _editor(hwnd: int, exe: Path) -> dict[str, str] | None:
     """Return the editor identity only while the editor accepts input."""
-    return _window(hwnd, exe, diagram=False)
+    return _window(hwnd, exe, kind=WindowKind.EDITOR)
 
 
 def diagram_window(hwnd: int, exe: Path, *, allow_disabled: bool = False) -> dict[str, str] | None:
     """Return the matching diagram identity or None for a different window."""
-    return _window(hwnd, exe, diagram=True, allow_disabled=allow_disabled)
+    return _window(hwnd, exe, kind=WindowKind.DIAGRAM, allow_disabled=allow_disabled)
 
 
-def _windows(exe: Path, *, diagram: bool) -> dict[int, dict[str, str]]:
+def dc_window(hwnd: int, exe: Path, *, allow_disabled: bool = False) -> dict[str, str] | None:
+    """Return the matching DC table identity or None for a different window."""
+    return _window(hwnd, exe, kind=WindowKind.DC_TABLE, allow_disabled=allow_disabled)
+
+
+def _windows(exe: Path, kind: WindowKind) -> dict[int, dict[str, str]]:
     """Return eligible windows by handle. Omit inaccessible or closing windows."""
     found = {}
 
     def collect(hwnd: int, _: object) -> bool:
         try:
-            record = _window(hwnd, exe, diagram=diagram)
+            record = _window(hwnd, exe, kind=kind)
         except pywintypes.error:
             # Inaccessible and disappearing windows cannot be eligible targets.
             return True
@@ -125,12 +146,17 @@ def _windows(exe: Path, *, diagram: bool) -> dict[int, dict[str, str]]:
 
 def editors(exe: Path) -> dict[int, dict[str, str]]:
     """List active schematic editors belonging to the configured executable."""
-    return _windows(exe, diagram=False)
+    return _windows(exe, WindowKind.EDITOR)
 
 
 def diagrams(exe: Path) -> dict[int, dict[str, str]]:
     """List active result diagrams belonging to the configured executable."""
-    return _windows(exe, diagram=True)
+    return _windows(exe, WindowKind.DIAGRAM)
+
+
+def dc_tables(exe: Path) -> dict[int, dict[str, str]]:
+    """List active operating-point tables for the configured TINA installation."""
+    return _windows(exe, WindowKind.DC_TABLE)
 
 
 def request(exe: Path, editor_id: str, analysis: Analysis) -> dict[str, str]:
@@ -148,6 +174,6 @@ def request(exe: Path, editor_id: str, analysis: Analysis) -> dict[str, str]:
         win32gui.PostMessage(hwnd, win32con.WM_COMMAND, command, 0)
     except pywintypes.error as exc:
         raise ValueError("Windows denied the TINA request. Check editor state and privileges.") from exc
+    tool = "tina_extract_dc_table" if analysis == Analysis.DC_TABLE else "tina_extract_results"
     return {**current, "analysis": analysis.value, "status": "queued",
-            "next": "Check TINA for settings or errors. For plots, verify the page in tina_status "
-                    "and call tina_extract_results. Inspect DC tables manually."}
+            "next": f"Check TINA for settings or errors. Verify the result in tina_status and call {tool}."}

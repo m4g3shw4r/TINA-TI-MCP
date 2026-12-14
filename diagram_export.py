@@ -1,4 +1,4 @@
-"""One bounded text export from a selected Windows TINA diagram."""
+"""One bounded text export from a selected TINA diagram or DC table."""
 
 import asyncio
 import ctypes
@@ -17,6 +17,7 @@ import winerror
 
 import desktop
 import files
+from dc_table import parse_dc_table
 from results import summarize
 
 # One modal export per server. Never queue another action behind a user dialog.
@@ -63,6 +64,24 @@ def _text(hwnd: int) -> str:
     return buffer.value
 
 
+def _dc_save_button(owner: int) -> int:
+    """Require a single named, enabled Save control in the selected DC table."""
+    buttons = []
+
+    def collect(hwnd: int, _: object) -> bool:
+        if (gui.IsWindowVisible(hwnd) and gui.IsWindowEnabled(hwnd)
+                and gui.GetClassName(hwnd).casefold() in {"button", "tbutton", "tbitbtn"}):
+            caption = _text(hwnd).replace("&", "").rstrip(".… ").casefold()
+            if caption in {"save", "save as", "save to file", "save as text", "save to text file"}:
+                buttons.append(hwnd)
+        return True
+
+    gui.EnumChildWindows(owner, collect, None)
+    if len(buttons) != 1:
+        raise ValueError("Expected one enabled DC table Save button. Save manually and use tina_read_dc_table.")
+    return buttons[0]
+
+
 def _dialogs(owner: int) -> list[int]:
     """Find visible native dialogs owned directly by the selected TINA window."""
     thread = win32process.GetWindowThreadProcessId(owner)
@@ -82,7 +101,8 @@ def _dialogs(owner: int) -> list[int]:
 def _controls(dialog: int, explicit_text: bool) -> tuple[int, int]:
     """Require an unambiguous classic Save dialog and a text-only destination."""
     if gui.GetWindowText(dialog).casefold() not in {"save", "save as", "export", "export as",
-                                                   "export to text", "export as text", "export text file"}:
+                                                   "export to text", "export as text", "export text file",
+                                                   "save as text", "save dc results", "save to file"}:
         raise ValueError("Unexpected TINA dialog. Check the export manually.")
     edits, buttons, types = [], [], []
 
@@ -136,30 +156,39 @@ def _closed_file(path: Path) -> bytes | None:
             raise ValueError("Refusing a linked or non-regular result file.")
         size = win32file.GetFileSize(handle)
         if size > files.EXPORT_BYTES:
-            raise ValueError("Diagram exceeds 8 MiB. Export a smaller trace.")
+            raise ValueError("Result exceeds 8 MiB. Export a smaller table.")
         if not size:
             return None
         _, data = win32file.ReadFile(handle, size)
         if len(data) != size:
-            raise ValueError("Incomplete diagram export. Inspect the file before retrying.")
+            raise ValueError("Incomplete result export. Inspect the file before retrying.")
         return data
     finally:
         handle.Close()
 
 
-async def _export(exe: Path, owner: int, selected: dict[str, str], path: Path) -> bytes:
+async def _export(exe: Path, owner: int, selected: dict[str, str], path: Path,
+                  kind: desktop.WindowKind) -> bytes:
     """Advance one export through dialog and file completion with a shared deadline."""
-    command, explicit_text = _export_command(gui.GetMenu(owner))
-    if _dialogs(owner) or desktop.diagram_window(owner, exe) != selected:
-        raise ValueError("Diagram changed or busy. Check tina_status again.")
+    if kind == desktop.WindowKind.DC_TABLE:
+        identity = desktop.dc_window
+        target, message, command = _dc_save_button(owner), con.BM_CLICK, 0
+        # TINA.CHM > Table of DC Results describes a text-only Save action.
+        explicit_text = True
+    else:
+        identity = desktop.diagram_window
+        target, message = owner, con.WM_COMMAND
+        command, explicit_text = _export_command(gui.GetMenu(owner))
+    if _dialogs(owner) or identity(owner, exe) != selected:
+        raise ValueError("Result window changed or busy. Check tina_status again.")
     deadline = time.monotonic() + TIMEOUT_SECONDS
-    gui.PostMessage(owner, con.WM_COMMAND, command, 0)
+    gui.PostMessage(target, message, command, 0)
     dialog = None
     previous = None
     while time.monotonic() < deadline:
         await asyncio.sleep(POLL_SECONDS)
-        if desktop.diagram_window(owner, exe, allow_disabled=True) != selected:
-            raise ValueError("Diagram changed during export. Check the active page.")
+        if identity(owner, exe, allow_disabled=True) != selected:
+            raise ValueError("Result window changed during export. Check tina_status.")
         opened = _dialogs(owner)
         if len(opened) > 1 or (dialog and opened and opened != [dialog]):
             raise ValueError("Unexpected TINA dialog. Check the export manually.")
@@ -174,21 +203,28 @@ async def _export(exe: Path, owner: int, selected: dict[str, str], path: Path) -
     raise ValueError(f"Export timed out. Check TINA and {path.name} before retrying.")
 
 
-async def extract(exe: Path, root: Path, diagram_id: str, offset: int, limit: int) -> dict[str, object]:
-    """Export the selected diagram and summarize its samples or raise ValueError."""
+async def extract(exe: Path, root: Path, result_id: str, offset: int, limit: int, *,
+                  kind: desktop.WindowKind = desktop.WindowKind.DIAGRAM) -> dict[str, object]:
+    """Export a selected TINA result to root and parse a page or raise ValueError."""
+    if kind == desktop.WindowKind.DC_TABLE:
+        discover, parse, prefix = desktop.dc_tables, parse_dc_table, "tina-dc"
+    elif kind == desktop.WindowKind.DIAGRAM:
+        discover, parse, prefix = desktop.diagrams, summarize, "tina"
+    else:
+        raise ValueError("Only plots and DC tables can be exported.")
     if not _EXPORT_LOCK.acquire(blocking=False):
         raise ValueError("An export is already running. Wait for it to finish.")
     try:
-        matches = [(h, d) for h, d in desktop.diagrams(exe).items() if d["diagram_id"] == diagram_id]
+        matches = [(h, d) for h, d in discover(exe).items() if d[kind.value] == result_id]
         if len(matches) != 1:
-            raise ValueError("Diagram unavailable or changed. Check tina_status.")
+            raise ValueError("Result unavailable or changed. Check tina_status.")
         owner, selected = matches[0]
-        path = files.workspace_file(root, f"tina-{secrets.token_hex(12)}.txt", files.EXPORTS)
+        path = files.workspace_file(root, f"{prefix}-{secrets.token_hex(12)}.txt", files.EXPORTS)
         if path.exists() or path.is_symlink() or path.is_junction() or len(str(path)) >= 260:
             raise ValueError("Choose a shorter workspace path with a free export filename.")
-        data = await _export(exe, owner, selected, path)
+        data = await _export(exe, owner, selected, path, kind)
         try:
-            summary = await asyncio.to_thread(summarize, data, offset, limit)
+            summary = await asyncio.to_thread(parse, data, offset, limit)
         except ValueError as exc:
             raise ValueError(f"Check the exported table {path.name}. {exc}") from exc
         return {**selected, "filename": path.name, **summary}

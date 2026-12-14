@@ -18,7 +18,9 @@ if sys.platform == "win32":
     import win32gui as gui
 
 DIAGRAM = {"diagram_id": "a" * 24, "title": "Demo - TR result1"}
+TABLE = {"table_id": "b" * 24, "title": "Voltages/Currents"}
 SAMPLES = b"Time (s)\tOutput (V)\r\n0\t1\r\n1e-3\t3\r\n2e-3\t-1\r\n"
+POINT = b"VP_1 5 V\r\nVP_2 2.5 V\r\nV_R1[1,2] 2.5V\r\nI_VG1[1,0] -2.5mA\r\n"
 
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 only")
@@ -43,10 +45,14 @@ class DiagramExport(unittest.IsolatedAsyncioTestCase):
         self.mock(desktop, "version", return_value="9.3.200.277")
         self.mock(desktop, "editors", return_value={})
         self.mock(desktop, "diagrams", return_value={self.owner: DIAGRAM})
+        self.mock(desktop, "dc_tables", return_value={})
+        self.dc_identity = self.mock(desktop, "dc_window", return_value=TABLE)
+        self.dc_save = 50
+        self.samples = SAMPLES
         self.identity = self.mock(desktop, "diagram_window", return_value=DIAGRAM)
         self.mock(gui, "GetMenu", return_value=self.menu)
         self.mock(gui, "GetClassName", side_effect={
-            self.dialog: "#32770", self.edit: "Edit", self.button: "Button",
+            self.dialog: "#32770", self.edit: "Edit", self.button: "Button", self.dc_save: "TButton",
         }.__getitem__)
         self.mock(gui, "GetWindowText", return_value="Save As")
         self.mock(gui, "GetParent", return_value=self.dialog)
@@ -76,7 +82,7 @@ class DiagramExport(unittest.IsolatedAsyncioTestCase):
             self.destination = buffer.value
             return 1
         self.assertEqual(msg, con.WM_GETTEXT)
-        buffer.value = "&Save" if hwnd == self.button else self.destination
+        buffer.value = {self.button: "&Save", self.dc_save: "&Save As..."}.get(hwnd, self.destination)
         return len(buffer.value)
 
     def dispatch(self, hwnd, message, command, unused):
@@ -84,16 +90,59 @@ class DiagramExport(unittest.IsolatedAsyncioTestCase):
         if hwnd == self.owner:
             self.assertEqual((message, command), (con.WM_COMMAND, 82))
             self.visible = True
+        elif hwnd == self.dc_save:
+            self.assertEqual((message, command), (con.BM_CLICK, 0))
+            self.visible = True
         else:
             self.assertEqual((hwnd, message), (self.button, con.BM_CLICK))
             path = Path(self.destination)
             self.assertEqual(path.parent, self.root)
             with path.open("xb") as stream:
-                stream.write(SAMPLES)
+                stream.write(self.samples)
             self.visible = False
 
     async def extract(self):
         return await export.extract(self.exe, self.root, DIAGRAM["diagram_id"], 0, 1)
+
+    def select_dc_table(self, buttons):
+        """Expose a synthetic TINA DC result dialog with the supplied children."""
+        desktop.dc_tables.return_value = {self.owner: TABLE}
+        self.samples = POINT
+        gui.EnumChildWindows.side_effect = lambda h, cb, arg: [
+            cb(child, arg) for child in (buttons if h == self.owner else (self.edit, self.button))
+        ]
+
+    async def test_dc_extraction_matches_reopening_saved_file(self):
+        self.select_dc_table([self.dc_save])
+        status = await self.server.call_tool("tina_status", {})
+        self.assertEqual(status.structured_content["dc_tables"], [TABLE])
+        result = await self.server.call_tool("tina_extract_dc_table", {"table_id": TABLE["table_id"]})
+        data = result.structured_content
+        self.assertEqual(data["table_id"], TABLE["table_id"])
+        self.assertEqual(data["row_count"], 4)
+        self.assertEqual(data["rows"][-1]["value"], -0.0025)
+        self.assertEqual(data["counts"]["node_voltage"], 2)
+        self.assertEqual((self.root / data["filename"]).read_bytes(), POINT)
+        reopened = await self.server.call_tool("tina_read_dc_table", {"filename": data["filename"]})
+        self.assertEqual(reopened.structured_content["rows"], data["rows"])
+        self.assertEqual(self.post.call_count, 2)
+        gui.GetMenu.assert_not_called()
+
+    async def test_dc_missing_or_ambiguous_save_blocks_dispatch(self):
+        for buttons in ([], [self.dc_save, self.button]):
+            with self.subTest(buttons=buttons), self.assertRaisesRegex(ValueError, "one enabled"):
+                self.select_dc_table(buttons)
+                await export.extract(self.exe, self.root, TABLE["table_id"], 0, 1,
+                                     kind=desktop.WindowKind.DC_TABLE)
+        self.post.assert_not_called()
+
+    async def test_changed_dc_table_blocks_dispatch(self):
+        self.select_dc_table([self.dc_save])
+        self.dc_identity.return_value = None
+        with self.assertRaisesRegex(ValueError, "changed"):
+            await export.extract(self.exe, self.root, TABLE["table_id"], 0, 1,
+                                 kind=desktop.WindowKind.DC_TABLE)
+        self.post.assert_not_called()
 
     async def test_mcp_extracts_current_page_and_retains_complete_export(self):
         status = await self.server.call_tool("tina_status", {})

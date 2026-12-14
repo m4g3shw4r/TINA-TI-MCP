@@ -12,6 +12,7 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 
 import desktop
 import files
+from dc_table import parse_dc_table
 from results import summarize
 
 DECK = "Divider\nV1 1 0 DC 2\nR1 1 2 1k\nR2 2 0 1k\n.END\n"
@@ -28,6 +29,7 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
             source = library / "Demo.TSC"
             source.write_bytes(b"fixture schematic")
             (root / "trace.txt").write_bytes(b"Time\tVoltage\n0\t3\n1\t-4\n2\t2\n")
+            (root / "point.tsv").write_bytes(b"VP_1\t3.3 V\nI_R1[1,0]\t-25 uA\n")
             params = StdioServerParameters(
                 command=sys.executable,
                 args=["-B", str(Path(__file__).with_name("server.py")),
@@ -37,7 +39,8 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                 await client.initialize()
                 tools = {tool.name for tool in (await client.list_tools()).tools}
                 self.assertEqual(tools, {"tina_status", "tina_list_files", "tina_copy_example",
-                                         "tina_create_netlist", "tina_read_netlist", "tina_read_results"})
+                                         "tina_create_netlist", "tina_read_netlist", "tina_read_results",
+                                         "tina_read_dc_table"})
 
                 async def call(tool, **arguments):
                     result = await client.call_tool(tool, arguments)
@@ -46,6 +49,11 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                     return result.structured_content
 
                 self.assertFalse((await call("tina_status"))["desktop_enabled"])
+                self.assertEqual((await call("tina_status"))["dc_tables"], [])
+                point = await call("tina_read_dc_table", filename="point.tsv", offset=1, limit=1)
+                self.assertEqual(point["row_count"], 2)
+                self.assertEqual(point["rows"], [{"label": "I_R1[1,0]", "kind": "component_current",
+                                                  "display": "-25 uA", "value": -25e-6, "unit": "A"}])
                 listing = await call("tina_list_files", source="examples", query="DEMO")
                 self.assertEqual(listing["names"], ["Category/Demo.TSC"])
                 await call("tina_copy_example", example=listing["names"][0], filename="copy.tsc")
@@ -61,6 +69,8 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                 for tool, args, reason in [
                     ("tina_create_netlist", {"filename": "new.cir", "text": DECK + "\n"}, "already exists"),
                     ("tina_read_results", {"filename": "../trace.txt"}, "plain filename"),
+                    ("tina_read_dc_table", {"filename": "../point.tsv"}, "plain filename"),
+                    ("tina_read_dc_table", {"filename": "trace.txt"}, "line 1"),
                     ("tina_copy_example", {"example": "../demo.tsc", "filename": "a.tsc"}, "exact example"),
                     ("tina_read_netlist", {"filename": "missing.cir"}, "missing"),
                     ("tina_list_files", {"limit": 101}, "limit"),
@@ -70,6 +80,55 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(error.is_error)
                         self.assertIn(reason, error.content[0].text)
                 self.assertEqual((root / "new.cir").read_text(), DECK)
+
+
+class OperatingPoint(unittest.TestCase):
+    """Synthetic named readings from the TINA 9 DC table help conventions."""
+
+    def test_kinds_and_signs_across_whole_table(self):
+        data = (b"Table of DC Results\r\nName\tValue\tUnit\r\nVP_3\t5\r\n"
+                b"V_R2[3, 1] = -1.25 mV\r\nI_R2(3,1);2,5;uA\r\nOut: +1.2e-3 [V]\r\n")
+        result = parse_dc_table(data, 1, 2)
+        self.assertEqual(result["counts"], {"node_voltage": 1, "component_voltage": 1,
+                                           "component_current": 1, "output": 1})
+        self.assertEqual(result["rows"][0], {"label": "V_R2[3, 1]", "kind": "component_voltage",
+                                             "display": "-1.25 mV", "value": -0.00125, "unit": "V"})
+        self.assertEqual(result["rows"][1]["value"], 2.5e-6)
+        self.assertEqual(parse_dc_table(data, 3, 1)["rows"][0]["value"], 0.0012)
+
+    def test_encodings_preserve_micro_sign(self):
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "cp1252"):
+            with self.subTest(encoding=encoding):
+                result = parse_dc_table("I_VG1 = -3 µA".encode(encoding), 0, 1)
+                self.assertEqual(result["rows"][0]["display"], "-3 µA")
+                self.assertEqual(result["rows"][0]["value"], -3e-6)
+
+    def test_signed_si_prefixes(self):
+        for prefix, exponent in [("f", -15), ("p", -12), ("n", -9), ("μ", -6), ("m", -3),
+                                 ("", 0), ("k", 3), ("M", 6), ("Meg", 6), ("G", 9), ("T", 12)]:
+            for sign in ("+", "-"):
+                with self.subTest(prefix=prefix, sign=sign):
+                    data = f"VP_1 {sign}1.234e1{prefix}V".encode()
+                    result = parse_dc_table(data, 0, 1)
+                    self.assertEqual(result["rows"][0]["value"], float(f"{sign}12.34e{exponent}"))
+
+    def test_rejects_invalid_rows_outside_page(self):
+        for row in ("I_R1 5V", "V_R1 6 A", "VP_1 NaN", "VP_3 1e999", "I_R2 1e-999",
+                    "Out 5", "V_ 1V", "Out 1.2.3V", "Out 1W", "I_R2(1,2] 1A",
+                    "VP_1 0 2", "bad\x00 1V", "A" * 4097):
+            with self.subTest(row=row[:20]), self.assertRaisesRegex(ValueError, "line 2"):
+                parse_dc_table(("VP_1 0V\n" + row).encode(), 0, 1)
+
+    def test_headers_without_readings(self):
+        with self.assertRaisesRegex(ValueError, "No DC readings"):
+            parse_dc_table(b"Voltages/Currents\nNodal voltages:\n", 0, 1)
+
+    def test_table_titles_do_not_capture_plots(self):
+        for title in ["Voltages/Currents", "Demo - Table of DC Results", "DC Results"]:
+            self.assertTrue(desktop._matches_title(title, desktop.WindowKind.DC_TABLE))
+            self.assertFalse(desktop._matches_title(title, desktop.WindowKind.DIAGRAM))
+        self.assertFalse(desktop._matches_title("Demo - DC result1", desktop.WindowKind.DC_TABLE))
+        self.assertTrue(desktop._matches_title("Demo - DC result1", desktop.WindowKind.DIAGRAM))
 
 
 class Boundaries(unittest.TestCase):
