@@ -41,8 +41,10 @@ Open the copy yourself in TINA-TI. Select an analysis and export a numeric trace
 | `tina_read_results` | Reads a .txt, .csv or .tsv `filename` up to 8 MiB. Returns columns, rows, row count and full-table extrema. |
 | `tina_read_dc_table` | Reads a saved .txt or .tsv operating point up to 8 MiB. Returns signed readings and counts by kind. |
 | `tina_validate_parameters` | Checks `analysis` and `parameters` offline and returns normalized inputs without touching TINA. |
+| `tina_plan_batch` | Validates a batch or sweep offline and returns all runs in order with their baselines. |
+| `tina_compare_results` | Compares 2–16 workspace exports of the same analysis against the first file. |
 
-Listing and results take a zero-based `offset` and a `limit` of 1 to 100, default 25. The catalog scans at most 10,000 entries. Workspace names are plain filenames up to 180 characters. No subdirectories, links or overwrites. Atomic creation requires hard-link support, such as NTFS.
+File listings and single results take a zero-based `offset` and a `limit` of 1 to 100, default 25. The catalog scans at most 10,000 entries. Workspace names are plain filenames up to 180 characters. No subdirectories, links or overwrites. Atomic creation requires hard-link support, such as NTFS.
 
 For `tina_read_results`, use one UTF-8 numeric table with 2 to 32 columns and at most 4,096 characters per line. The first column is the independent variable. An optional header carries names and units. Separate values with tabs, commas, semicolons or whitespace. Decimal commas require tabs or semicolons. Whitespace headers must have one token per column. Remove extra titles, engineering suffixes, mixed tables and thousands separators. The first occurrence wins ties. Values retain source units. No unit conversions or interpolation are performed.
 
@@ -104,6 +106,63 @@ Pass any of the following JSON objects as arguments to `tina_validate_parameters
 Use finite JSON numbers without unit suffixes. Both sweeps require an integer `points` count including both endpoints. The server accepts 2 to 100,000 points to bound requested work. TINA can impose its own limits. The installed `TINA.CHM` topics **Transfer Characteristic**, **AC Transfer** and **Transient Analysis** describe these settings.
 
 Omit `parameters` to keep TINA's current settings. DC operating-point tables take no parameters. When supplying an object, omitted switches and selectors retain their prior state. TINA may remember changes for future runs, including the selected DC input. The server never saves the schematic.
+
+## Batch runs and parameter sweeps
+
+Start offline with `tina_plan_batch`. Pass either example below as the tool arguments. The planner validates **every run** before execution. It accepts 2–16 runs. The first run of each analysis type is the baseline for that type.
+
+### Sweep settings
+
+The following plan compares two end times and two integration methods in four transient simulations.
+
+```json
+{
+  "plan": {
+    "analysis": "transient",
+    "base": {"start_seconds": 0, "draw_excitation": true},
+    "axes": {"end_seconds": [0.001, 0.002], "integration_method": ["euler", "gear"]}
+  }
+}
+```
+
+Each axis accepts explicit values for one field from the parameter examples above. The planner sorts field names alphabetically and takes every combination, with the last field varying fastest. Array order is preserved. Keep fixed fields in `base` separate from the axes. A sweep can vary supported DC sweep, AC transfer or transient settings. It does not edit schematic component values. For a resistor sweep within one DC transfer analysis, use the resistor's selectable TINA input name and specify endpoints in ohms.
+
+### Named batch
+
+Use `runs` for an exact sequence, including mixed analysis types. Give each run a distinct name. Set all options that must be reproducible because TINA can retain settings from previous runs.
+
+```json
+{
+  "plan": {
+    "runs": [
+      {"name": "bias", "analysis": "dc_table"},
+      {"name": "coarse", "analysis": "ac_transfer",
+       "parameters": {"start_hz": 10, "end_hz": 100000, "points": 101, "spacing": "logarithmic"}},
+      {"name": "fine", "analysis": "ac_transfer",
+       "parameters": {"start_hz": 10, "end_hz": 100000, "points": 501, "spacing": "logarithmic"}}
+    ]
+  }
+}
+```
+
+### Execute and collect
+
+Only in desktop mode, add the verified `editor_id` beside `plan` and call `tina_run_batch`. Runs execute serially on one editor under the desktop lock. The tool uses the single-run checks described below. It may accept a new, previously unseen numbered page in a diagram created and exported by the same batch after confirming settings. It never reuses a diagram already open when the batch started. Between runs it can press Close on a DC table it just exported. It leaves the last result open.
+
+Every successful export has a distinct filename and SHA-256 checksum. The response and a new `tina-batch-<random>.json` workspace report contain the plan, collected runs, settings, filenames, checksums and requested comparison page. The report uses version 1. Check `report_filename` or `report_error` in the response. A failed analysis, export or DC table dismissal stops the batch without retries. Inspect `status`, `failure`, `collected` and `skipped` before proceeding. Cancellation can leave raw exports without a report. No previous files are overwritten.
+
+`timeout_seconds` applies to each analysis. The project allows 1,200 seconds per MCP tool call to cover 16 runs with up to 40 seconds for each analysis, 15 seconds for export and 15 seconds for intermediate DC table dismissal, plus processing. Other clients may need a longer timeout than their default.
+
+### Compare results offline
+
+Ask the client to call `tina_compare_results` with `analysis` and an ordered `filenames` array from the workspace. Put the baseline first. Verify that all files came from the same analysis and use consistent units. The tool cannot establish provenance from text alone.
+
+- DC tables compare signed values by label, kind and base unit. `delta_value` is the current reading minus the baseline in V or A. The comparison supports up to 4,096 readings per table.
+- Plots compare whole-file minima and maxima by trace name, with the x location of each extreme. `delta_min` and `delta_max` subtract the corresponding baseline extremes in the exported units. Check `x_range` and `range_changed` before interpreting them. No interpolation or sample-by-sample subtraction is performed. Headerless tables use column position, indicated by `labels` set to `position`.
+- A missing, duplicated or incompatible label marks the run's comparison as `incompatible` and omits deltas. Its export is retained and later runs can proceed.
+- Both tools page the metrics of each run with zero-based `offset` and `limit` from 1 to 32, default 10. Use the saved files to request more metrics without running another simulation.
+
+Run `.\.venv\Scripts\python.exe -B -m unittest test_batch -v` for the offline batch checks. They simulate the desktop and write synthetic exports only in temporary directories. Live verification requires checking the report against manual runs on a disposable schematic.
 
 ## Experimental Windows analysis and extraction
 

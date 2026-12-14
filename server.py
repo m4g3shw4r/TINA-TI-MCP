@@ -14,6 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+import batch
 import desktop
 import files
 from parameters import Parameters, validate
@@ -31,6 +32,8 @@ CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False,
 DESKTOP_ACTION = ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                  idempotent_hint=False, open_world_hint=True)
 EditorId = Annotated[str, Field(pattern="^[a-f0-9]{24}$")]
+MetricLimit = Annotated[int, Field(ge=1, le=batch.MAX_METRICS, strict=True)]
+Timeout = Annotated[int, Field(ge=1, le=40, strict=True)]
 
 
 @contextmanager
@@ -154,6 +157,19 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
         """Validate a tina_run_analysis parameter set offline. Does not check installed controls or inputs."""
         return {"analysis": analysis, "parameters": validate(desktop.Analysis(analysis), parameters)}
 
+    @server.tool(annotations=READ)
+    @_report_errors
+    def tina_plan_batch(plan: batch.Plan) -> dict[str, object]:
+        """Validate and expand 2–16 named runs or a Cartesian parameter sweep offline."""
+        return batch.preview(batch.expand(plan))
+
+    @server.tool(annotations=READ)
+    @_report_errors
+    def tina_compare_results(analysis: desktop.Analysis, filenames: batch.Files,
+                             offset: Offset = 0, limit: MetricLimit = 10) -> dict[str, object]:
+        """Compare saved exports of one analysis to the first file by label. Page metrics per file."""
+        return batch.compare_files(root, analysis, filenames, offset, limit)
+
     if enable_desktop and exe:
         import diagram_export
         import simulation
@@ -173,9 +189,23 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
                     desktop_lock.release()
 
         @server.tool(annotations=DESKTOP_ACTION)
+        async def tina_run_batch(
+            editor_id: EditorId, plan: batch.Plan, timeout_seconds: Timeout = 30,
+            offset: Offset = 0, limit: MetricLimit = 10,
+        ) -> dict[str, object]:
+            """Run a validated batch serially in one editor, collecting exports and first-run deltas.
+
+            Timeout applies per analysis. Stops at the first execution error. May close DC result
+            tables it creates between runs. Inspect the report before starting another batch.
+            """
+            with desktop_action():
+                cases = batch.expand(plan)
+                return await simulation.run_batch(exe, root, editor_id, cases, timeout_seconds, offset, limit)
+
+        @server.tool(annotations=DESKTOP_ACTION)
         async def tina_run_analysis(
             editor_id: EditorId, analysis: desktop.Analysis,
-            timeout_seconds: Annotated[int, Field(ge=1, le=40, strict=True)] = 30,
+            timeout_seconds: Timeout = 30,
             offset: Offset = 0, limit: Limit = 25,
             parameters: Parameters | None = None,
         ) -> dict[str, object]:

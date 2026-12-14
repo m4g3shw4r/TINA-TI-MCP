@@ -29,6 +29,7 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
             source = library / "Demo.TSC"
             source.write_bytes(b"fixture schematic")
             (root / "trace.txt").write_bytes(b"Time\tVoltage\n0\t3\n1\t-4\n2\t2\n")
+            (root / "second.txt").write_bytes(b"Time\tVoltage\n0\t5\n1\t-3\n2\t2\n")
             (root / "point.tsv").write_bytes(b"VP_1\t3.3 V\nI_R1[1,0]\t-25 uA\n")
             params = StdioServerParameters(
                 command=sys.executable,
@@ -40,7 +41,8 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                 tools = {tool.name for tool in (await client.list_tools()).tools}
                 self.assertEqual(tools, {"tina_status", "tina_list_files", "tina_copy_example",
                                          "tina_create_netlist", "tina_read_netlist", "tina_read_results",
-                                         "tina_read_dc_table", "tina_validate_parameters"})
+                                         "tina_read_dc_table", "tina_validate_parameters",
+                                         "tina_plan_batch", "tina_compare_results"})
 
                 async def call(tool, **arguments):
                     result = await client.call_tool(tool, arguments)
@@ -50,6 +52,14 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
 
                 self.assertFalse((await call("tina_status"))["desktop_enabled"])
                 self.assertEqual((await call("tina_status"))["dc_tables"], [])
+                plan = await call("tina_plan_batch", plan={
+                    "analysis": "transient", "axes": {"end_seconds": [0.1, 0.2]},
+                })
+                self.assertEqual(plan["runs"][1]["baseline"], "run-01")
+                comparison = await call("tina_compare_results", analysis="transient",
+                                        filenames=["trace.txt", "second.txt"])
+                delta = comparison["runs"][1]["metrics"][0]
+                self.assertEqual((delta["delta_min"], delta["delta_max"]), (1, 2))
                 sweep = {"start_value": 5, "end_value": -5, "points": 101, "hysteresis": True}
                 checked = await call("tina_validate_parameters", analysis="dc_sweep", parameters=sweep)
                 self.assertEqual(checked, {"analysis": "dc_sweep", "parameters": sweep})
@@ -73,6 +83,8 @@ class OfflineProtocol(unittest.IsolatedAsyncioTestCase):
                     "column": "Voltage", "min": -4, "min_at_x": 1, "max": 3, "max_at_x": 0,
                 })
                 for tool, args, reason in [
+                    ("tina_compare_results", {"analysis": "transient",
+                                              "filenames": ["trace.txt", "../bad.txt"]}, "plain filename"),
                     ("tina_validate_parameters", {"analysis": "ac_transfer", "parameters": sweep}, "match"),
                     ("tina_create_netlist", {"filename": "new.cir", "text": DECK + "\n"}, "already exists"),
                     ("tina_read_results", {"filename": "../trace.txt"}, "plain filename"),

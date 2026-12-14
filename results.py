@@ -36,6 +36,7 @@ def summarize(data: bytes, offset: int, limit: int) -> dict:
     count = 0
     rows = []
     headers = None
+    label_source = "header"
     delimiter = None
     with stream:
         for number, line in enumerate(iter(lambda: stream.readline(MAX_LINE + 1), ""), 1):
@@ -57,6 +58,7 @@ def summarize(data: bytes, offset: int, limit: int) -> dict:
                     headers = cells
                     continue
                 headers = ["x"] + [f"trace_{i}" for i in range(1, len(cells))]
+                label_source = "position"
             if len(cells) != len(headers):
                 raise ValueError(f"Unexpected column count at line {number}. Export one table.")
             values = _numbers(cells, delimiter in ("\t", ";"), number)
@@ -76,7 +78,7 @@ def summarize(data: bytes, offset: int, limit: int) -> dict:
     if not count:
         raise ValueError("No samples found. Export a numeric trace table.")
     return {
-        "columns": headers, "row_count": count, "offset": offset, "rows": rows,
+        "columns": headers, "label_source": label_source, "row_count": count, "offset": offset, "rows": rows,
         "extrema": [
             {"column": name, "min": minima[i], "min_at_x": min_at[i],
              "max": maxima[i], "max_at_x": max_at[i]}

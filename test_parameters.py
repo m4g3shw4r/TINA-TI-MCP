@@ -11,7 +11,7 @@ if sys.platform == "win32":
     import win32gui as gui
 
 
-class ConfiguredRuns(SimulationFixture):
+class ParameterFixture(SimulationFixture):
     """Simulate the numeric rows, selectors and input list in TINA's settings dialogs."""
 
     def setUp(self):
@@ -86,6 +86,10 @@ class ConfiguredRuns(SimulationFixture):
             self.assertEqual((msg, size, buffer), (con.WM_COMMAND, con.CBN_SELCHANGE << 16 | 20, self.combo))
             return 0
         return super().message(hwnd, msg, size, buffer)
+
+
+class ConfiguredRuns(ParameterFixture):
+    """Verify the parameter writes and failure behavior of one analysis."""
 
     async def test_dc_source_and_descending_hysteresis_sweep(self):
         self.numeric[303] = "20"

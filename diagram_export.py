@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 from ctypes import wintypes
+import hashlib
 from pathlib import Path
 import secrets
 import time
@@ -61,20 +62,23 @@ def control_text(hwnd: int) -> str:
     return buffer.value
 
 
-def _dc_save_button(owner: int) -> int:
-    """Require a single named, enabled Save control in the selected DC table."""
+def dc_button(owner: int, *, close: bool = False) -> int:
+    """Identify a unique enabled Save or Close control in a verified DC table."""
     buttons = []
+    names = {"close"} if close else {"save", "save as", "save to file", "save as text", "save to text file"}
 
     def collect(hwnd: int, _: object) -> bool:
         if (gui.IsWindowVisible(hwnd) and gui.IsWindowEnabled(hwnd)
                 and gui.GetClassName(hwnd).casefold() in {"button", "tbutton", "tbitbtn"}):
             caption = control_text(hwnd).replace("&", "").rstrip(".… ").casefold()
-            if caption in {"save", "save as", "save to file", "save as text", "save to text file"}:
+            if caption in names:
                 buttons.append(hwnd)
         return True
 
     gui.EnumChildWindows(owner, collect, None)
     if len(buttons) != 1:
+        if close:
+            raise ValueError("Cannot verify a unique DC table Close button. Inspect TINA.")
         raise ValueError("Expected one enabled DC table Save button. Save manually and use tina_read_dc_table.")
     return buttons[0]
 
@@ -169,7 +173,7 @@ async def _export(exe: Path, owner: int, selected: dict[str, str], path: Path,
     """Advance one export through dialog and file completion with a shared deadline."""
     if kind == desktop.WindowKind.DC_TABLE:
         identity = desktop.dc_window
-        target, message, command = _dc_save_button(owner), con.BM_CLICK, 0
+        target, message, command = dc_button(owner), con.BM_CLICK, 0
         # TINA.CHM > Table of DC Results describes a text-only Save action.
         explicit_text = True
     else:
@@ -222,6 +226,6 @@ async def extract(exe: Path, root: Path, result_id: str, offset: int, limit: int
             summary = await asyncio.to_thread(parse, data, offset, limit)
         except ValueError as exc:
             raise ValueError(f"Check the exported table {path.name}. {exc}") from exc
-        return {**selected, "filename": path.name, **summary}
+        return {**selected, "filename": path.name, "sha256": hashlib.sha256(data).hexdigest(), **summary}
     except pywintypes.error as exc:
         raise ValueError("Windows export failed. Check TINA, permissions and the workspace.") from exc

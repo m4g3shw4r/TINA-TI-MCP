@@ -2,3 +2,5 @@
 command = 'D:\Mageshwar\Calton\tina-ti-mcp\.venv\Scripts\python.exe'
 args = ['-B', 'D:\Mageshwar\Calton\tina-ti-mcp\server.py']
 startup_timeout_sec = 30
+# Up to 16 analyses with 40 s for each result, 15 s to export and 15 s to release a DC table.
+tool_timeout_sec = 1200

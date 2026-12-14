@@ -1,8 +1,11 @@
 """Run one TINA-TI analysis against an existing editor and export its new result."""
 
 import asyncio
+from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import re
+import secrets
 import time
 
 import pywintypes
@@ -10,8 +13,10 @@ import win32con as con
 import win32gui as gui
 import win32process
 
+import batch
 import desktop
 import diagram_export
+import files
 import settings_dialog
 from desktop import Analysis, WindowKind
 from parameters import Parameters, validate
@@ -22,6 +27,21 @@ _PLOTS = {
     Analysis.AC_TRANSFER: r"ac\b",
     Analysis.TRANSIENT: r"(?:tr|transient)\b",
 }
+
+
+@dataclass
+class _BatchPlots:
+    """Track only diagrams successfully exported by this batch and their previous page titles."""
+
+    ids: set[str] = field(default_factory=set)
+    titles: set[str] = field(default_factory=set)
+
+    def reusable(self, exe: Path, before: dict[int, str]) -> set[int]:
+        """Identify previously collected diagrams that still show a known page."""
+        if not self.ids:
+            return set()
+        return {h for h, record in desktop.diagrams(exe).items()
+                if record["diagram_id"] in self.ids and before.get(h) == record["title"]}
 
 
 def _visible(thread: tuple[int, int]) -> dict[int, str]:
@@ -103,7 +123,8 @@ def _settings(windows: dict[int, str], expected: str | None, kind: WindowKind) -
 
 async def _wait(exe: Path, editor: int, request: dict[str, str], analysis: Analysis,
                 thread: tuple[int, int], before: dict[int, str], deadline: float,
-                parameters: Parameters | None) -> tuple[WindowKind, str, bool]:
+                parameters: Parameters | None, reusable: set[int], plots: _BatchPlots | None
+                ) -> tuple[WindowKind, str, bool]:
     """Wait for two matching observations of a fresh enabled result within the deadline."""
     kind = WindowKind.DC_TABLE if analysis == Analysis.DC_TABLE else WindowKind.DIAGRAM
     identify = desktop.dc_window if kind == WindowKind.DC_TABLE else desktop.diagram_window
@@ -115,7 +136,15 @@ async def _wait(exe: Path, editor: int, request: dict[str, str], analysis: Analy
         if time.monotonic() >= deadline:
             raise ValueError("Analysis timed out. Check TINA for a dialog or reused result before retrying.")
         _verify_editor(editor, exe, request["editor_id"])
-        fresh = {h: t for h, t in _visible(thread).items() if h not in before}
+        visible = _visible(thread)
+        fresh = {h: t for h, t in visible.items() if h not in before}
+        if plots and confirmed and kind == WindowKind.DIAGRAM:
+            # TINA may add a numbered page to a diagram created earlier in this batch.
+            for hwnd in reusable:
+                title = visible.get(hwnd, "")
+                if (title not in plots.titles and title not in before.values()
+                        and desktop.matches_title(title, kind) and re.search(r"\d+$", title)):
+                    fresh[hwnd] = title
         settings = _settings(fresh, expected, kind)
         candidate = _candidate(fresh, analysis, kind, request["title"])
         if settings is not None and expected is not None:
@@ -143,7 +172,8 @@ async def _wait(exe: Path, editor: int, request: dict[str, str], analysis: Analy
 
 
 async def run(exe: Path, root: Path, editor_id: str, analysis: Analysis, timeout_seconds: int,
-              offset: int, limit: int, *, parameters: Parameters | None = None) -> dict[str, object]:
+              offset: int, limit: int, *, parameters: Parameters | None = None,
+              plots: _BatchPlots | None = None) -> dict[str, object]:
     """Validate options before dispatch, then return one parsed page or fail without retrying."""
     applied = validate(analysis, parameters) if parameters is not None else None
     try:
@@ -153,14 +183,74 @@ async def run(exe: Path, root: Path, editor_id: str, analysis: Analysis, timeout
         if editor not in before or any(desktop.matches_title(t, WindowKind.EDITOR)
                                        for h, t in before.items() if h != editor):
             raise ValueError("Cannot isolate the editor. Use one editor per TINA UI thread.")
+        reusable = plots.reusable(exe, before) if plots else set()
         request = desktop.request(exe, editor_id, analysis)
         kind, result_id, confirmed = await _wait(
-            exe, editor, request, analysis, thread, before, time.monotonic() + timeout_seconds, parameters,
+            exe, editor, request, analysis, thread, before, time.monotonic() + timeout_seconds,
+            parameters, reusable, plots,
         )
         _verify_editor(editor, exe, editor_id)
         result = await diagram_export.extract(exe, root, result_id, offset, limit, kind=kind)
+        if plots and kind == WindowKind.DIAGRAM:
+            plots.ids.add(result_id)
+            plots.titles.add(result["title"])
     except pywintypes.error as exc:
         raise ValueError("Windows could not verify the analysis windows. Inspect TINA before retrying.") from exc
     return {**result, "editor_id": editor_id, "editor_title": request["title"],
             "analysis": analysis.value, "status": "extracted", "settings_confirmed": confirmed,
             "applied_parameters": applied}
+
+
+async def _release_table(exe: Path, editor_id: str, table_id: str) -> None:
+    """Dismiss only this run's newly exported table before the next dispatch."""
+    matches = [h for h, record in desktop.dc_tables(exe).items() if record["table_id"] == table_id]
+    if len(matches) != 1:
+        raise ValueError("Exported DC table changed. Check TINA before continuing.")
+    owner = matches[0]
+    close = diagram_export.dc_button(owner, close=True)
+    current = desktop.dc_window(owner, exe)
+    if not current or current["table_id"] != table_id:
+        raise ValueError("DC table identity changed. Check TINA before continuing.")
+    gui.PostMessage(close, con.BM_CLICK, 0, 0)
+    deadline = time.monotonic() + diagram_export.TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        await asyncio.sleep(diagram_export.POLL_SECONDS)
+        if owner not in desktop.dc_tables(exe) and any(
+                item["editor_id"] == editor_id for item in desktop.editors(exe).values()):
+            return
+    raise ValueError("Editor did not return after DC export. Check TINA for a dialog.")
+
+
+async def run_batch(exe: Path, root: Path, editor_id: str, cases: list[batch.Case],
+                    timeout_seconds: int, offset: int, limit: int) -> dict[str, object]:
+    """Run prevalidated cases under one desktop lock. Keep completed exports on failure."""
+    plots = _BatchPlots()
+    collection = batch.Collection(offset, limit)
+    report = {"version": 1, "editor_id": editor_id, "plan": batch.preview(cases),
+              "status": "completed", "runs": collection.runs}
+    for index, case in enumerate(cases):
+        stage = "analysis"
+        try:
+            await asyncio.sleep(0)
+            page_size = batch.MAX_DC_ROWS if case.analysis == Analysis.DC_TABLE else 0
+            data = await run(exe, root, editor_id, case.analysis, timeout_seconds, 0, page_size,
+                             parameters=case.parameters, plots=plots)
+            collection.add(case.name, case.analysis, data)
+            if case.analysis == Analysis.DC_TABLE and index + 1 < len(cases):
+                stage = "close_dc_table"
+                await _release_table(exe, editor_id, data["table_id"])
+        except (ValueError, OSError, pywintypes.error) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else "Check Windows permissions and TINA."
+            report.update(status="stopped", failure={"run": case.name, "stage": stage, "reason": reason})
+            break
+    report["collected"] = len(collection.runs)
+    report["skipped"] = [case.name for case in cases[index + 1:]]
+    filename = f"tina-batch-{secrets.token_hex(12)}.json"
+    try:
+        path = files.workspace_file(root, filename, {".json"})
+        payload = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+        files.create_file(path, payload.encode("utf-8"))
+        report["report_filename"] = filename
+    except (OSError, ValueError):
+        report["report_error"] = "Could not save the batch report. Keep this response and check the workspace."
+    return report
