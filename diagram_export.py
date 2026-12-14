@@ -1,0 +1,198 @@
+"""One bounded text export from a selected Windows TINA diagram."""
+
+import asyncio
+import ctypes
+from ctypes import wintypes
+from pathlib import Path
+import secrets
+import time
+from threading import Lock
+
+import pywintypes
+import win32con as con
+import win32file
+import win32gui as gui
+import win32process
+import winerror
+
+import desktop
+import files
+from results import summarize
+
+# One modal export per server. Never queue another action behind a user dialog.
+_EXPORT_LOCK = Lock()
+TIMEOUT_SECONDS = 15
+POLL_SECONDS = 0.15
+MESSAGE_TIMEOUT_MS = 750
+# Win32 dlgs.h identifiers for classic file dialogs.
+FILENAME_EDIT = 0x480
+FILENAME_COMBO = 0x47C
+FILE_TYPE_COMBO = 0x470
+_TEXT = ("text", "as text", "text file", "as text file", "text (*.txt)", "text file (*.txt)")
+
+
+def _export_command(menu: int) -> tuple[int, bool]:
+    """Return File > Export command and whether it explicitly selects text."""
+    file_menu = desktop.menu_item(menu, ("file",)).hSubMenu
+    export = desktop.menu_item(file_menu, ("export", "exports"))
+    specific = bool(export.hSubMenu)
+    item = desktop.menu_item(export.hSubMenu, _TEXT) if specific else export
+    if item.hSubMenu or not 0 < item.wID <= 0xFFFF:
+        raise ValueError("No supported text export command. Use File > Export manually.")
+    return item.wID, specific
+
+
+def _send(hwnd: int, message: int, size: int, buffer: ctypes.Array) -> int:
+    """Pass a UTF-16 buffer via a bounded, marshalled Windows text message."""
+    send = ctypes.WinDLL("user32", use_last_error=True).SendMessageTimeoutW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p,
+                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = wintypes.LPARAM
+    result = ctypes.c_size_t()
+    if not send(hwnd, message, size, buffer, con.SMTO_ABORTIFHUNG | con.SMTO_BLOCK,
+                MESSAGE_TIMEOUT_MS, ctypes.byref(result)):
+        raise ValueError("TINA dialog did not respond. Inspect it before retrying.")
+    return result.value
+
+
+def _text(hwnd: int) -> str:
+    """Read a short dialog field, rejecting truncation."""
+    buffer = ctypes.create_unicode_buffer(512)
+    if _send(hwnd, con.WM_GETTEXT, len(buffer), buffer) >= len(buffer) - 1:
+        raise ValueError("Unexpectedly long dialog field. Inspect the export manually.")
+    return buffer.value
+
+
+def _dialogs(owner: int) -> list[int]:
+    """Find visible native dialogs owned directly by the selected TINA window."""
+    thread = win32process.GetWindowThreadProcessId(owner)
+    matches = []
+
+    def collect(hwnd: int, _: object) -> bool:
+        if (gui.IsWindowVisible(hwnd) and gui.GetClassName(hwnd) == "#32770"
+                and win32process.GetWindowThreadProcessId(hwnd) == thread
+                and gui.GetWindow(hwnd, con.GW_OWNER) == owner):
+            matches.append(hwnd)
+        return True
+
+    gui.EnumWindows(collect, None)
+    return matches
+
+
+def _controls(dialog: int, explicit_text: bool) -> tuple[int, int]:
+    """Require an unambiguous classic Save dialog and a text-only destination."""
+    if gui.GetWindowText(dialog).casefold() not in {"save", "save as", "export", "export as",
+                                                   "export to text", "export as text", "export text file"}:
+        raise ValueError("Unexpected TINA dialog. Check the export manually.")
+    edits, buttons, types = [], [], []
+
+    def collect(hwnd: int, _: object) -> bool:
+        if not gui.IsWindowVisible(hwnd) or not gui.IsWindowEnabled(hwnd):
+            return True
+        kind = gui.GetClassName(hwnd).casefold()
+        ident = gui.GetDlgCtrlID(hwnd)
+        if kind == "edit":
+            parent = gui.GetParent(hwnd)
+            if ident == FILENAME_EDIT or gui.GetDlgCtrlID(parent) == FILENAME_COMBO:
+                edits.append(hwnd)
+        elif kind == "button" and ident == con.IDOK and _text(hwnd).replace("&", "").casefold() == "save":
+            buttons.append(hwnd)
+        elif kind == "combobox" and ident == FILE_TYPE_COMBO:
+            types.append(_text(hwnd).casefold())
+        return True
+
+    gui.EnumChildWindows(dialog, collect, None)
+    if len(edits) != 1 or len(buttons) != 1:
+        raise ValueError("Cannot identify the filename and Save controls. Export manually.")
+    if (types or not explicit_text) and (len(types) != 1 or "(*.txt)" not in types[0]):
+        raise ValueError("Export format is unverified. Choose text in TINA and export manually.")
+    return edits[0], buttons[0]
+
+
+def _save(owner: int, dialog: int, path: Path, explicit_text: bool) -> None:
+    """Set and verify only the generated path. Never approve replacement prompts."""
+    edit, button = _controls(dialog, explicit_text)
+    if not _send(edit, con.WM_SETTEXT, 0, ctypes.create_unicode_buffer(str(path))):
+        raise ValueError("TINA refused the generated filename.")
+    if (_dialogs(owner) != [dialog] or _controls(dialog, explicit_text) != (edit, button)
+            or _text(edit) != str(path) or path.exists() or path.is_symlink() or path.is_junction()):
+        raise ValueError("Export target changed. Inspect the dialog before retrying.")
+    gui.PostMessage(button, con.BM_CLICK, 0, 0)
+
+
+def _closed_file(path: Path) -> bytes | None:
+    """Read the new file exclusively once its writer closes. Reject links and devices."""
+    try:
+        handle = win32file.CreateFile(str(path), con.GENERIC_READ, 0, None,
+                                     con.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None)
+    except pywintypes.error as exc:
+        if exc.winerror in (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_SHARING_VIOLATION):
+            return None
+        raise
+    try:
+        info = win32file.GetFileInformationByHandle(handle)
+        attributes, links = info[0], info[7]
+        if links != 1 or attributes & (con.FILE_ATTRIBUTE_REPARSE_POINT | con.FILE_ATTRIBUTE_DIRECTORY):
+            raise ValueError("Refusing a linked or non-regular result file.")
+        size = win32file.GetFileSize(handle)
+        if size > files.EXPORT_BYTES:
+            raise ValueError("Diagram exceeds 8 MiB. Export a smaller trace.")
+        if not size:
+            return None
+        _, data = win32file.ReadFile(handle, size)
+        if len(data) != size:
+            raise ValueError("Incomplete diagram export. Inspect the file before retrying.")
+        return data
+    finally:
+        handle.Close()
+
+
+async def _export(exe: Path, owner: int, selected: dict[str, str], path: Path) -> bytes:
+    """Advance one export through dialog and file completion with a shared deadline."""
+    command, explicit_text = _export_command(gui.GetMenu(owner))
+    if _dialogs(owner) or desktop.diagram_window(owner, exe) != selected:
+        raise ValueError("Diagram changed or busy. Check tina_status again.")
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    gui.PostMessage(owner, con.WM_COMMAND, command, 0)
+    dialog = None
+    previous = None
+    while time.monotonic() < deadline:
+        await asyncio.sleep(POLL_SECONDS)
+        if desktop.diagram_window(owner, exe, allow_disabled=True) != selected:
+            raise ValueError("Diagram changed during export. Check the active page.")
+        opened = _dialogs(owner)
+        if len(opened) > 1 or (dialog and opened and opened != [dialog]):
+            raise ValueError("Unexpected TINA dialog. Check the export manually.")
+        if dialog is None and opened:
+            dialog = opened[0]
+            _save(owner, dialog, path, explicit_text)
+        elif dialog and not opened and gui.IsWindowEnabled(owner):
+            data = _closed_file(path)
+            if data is not None and data == previous:
+                return data
+            previous = data
+    raise ValueError(f"Export timed out. Check TINA and {path.name} before retrying.")
+
+
+async def extract(exe: Path, root: Path, diagram_id: str, offset: int, limit: int) -> dict[str, object]:
+    """Export the selected diagram and summarize its samples or raise ValueError."""
+    if not _EXPORT_LOCK.acquire(blocking=False):
+        raise ValueError("An export is already running. Wait for it to finish.")
+    try:
+        matches = [(h, d) for h, d in desktop.diagrams(exe).items() if d["diagram_id"] == diagram_id]
+        if len(matches) != 1:
+            raise ValueError("Diagram unavailable or changed. Check tina_status.")
+        owner, selected = matches[0]
+        path = files.workspace_file(root, f"tina-{secrets.token_hex(12)}.txt", files.EXPORTS)
+        if path.exists() or path.is_symlink() or path.is_junction() or len(str(path)) >= 260:
+            raise ValueError("Choose a shorter workspace path with a free export filename.")
+        data = await _export(exe, owner, selected, path)
+        try:
+            summary = await asyncio.to_thread(summarize, data, offset, limit)
+        except ValueError as exc:
+            raise ValueError(f"Check the exported table {path.name}. {exc}") from exc
+        return {**selected, "filename": path.name, **summary}
+    except pywintypes.error as exc:
+        raise ValueError("Windows export failed. Check TINA, permissions and the workspace.") from exc
+    finally:
+        _EXPORT_LOCK.release()

@@ -1,7 +1,8 @@
 """TINA-TI MCP server. The client owns this stdio process and its lifetime."""
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import wraps
 import os
 from pathlib import Path
@@ -26,20 +27,27 @@ CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False,
                          idempotent_hint=False, open_world_hint=False)
 
 
-def _report_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+@contextmanager
+def _tool_errors() -> Iterator[None]:
     """Convert expected validation and filesystem errors into safe MCP tool errors."""
+    try:
+        yield
+    except UnicodeError as exc:
+        raise ToolError("Use UTF-8 or ASCII text.") from exc
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise ToolError("File or directory missing. Check tina_status and tina_list_files.") from exc
+    except OSError as exc:
+        raise ToolError("File operation failed. Check permissions, file locks and disk space.") from exc
+
+
+def _report_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    """Apply the shared error boundary to a synchronous tool."""
     @wraps(fn)
     def checked(*args: P.args, **kwargs: P.kwargs) -> R:
-        try:
+        with _tool_errors():
             return fn(*args, **kwargs)
-        except UnicodeError as exc:
-            raise ToolError("Use UTF-8 or ASCII text.") from exc
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise ToolError("File or directory missing. Check tina_status and tina_list_files.") from exc
-        except OSError as exc:
-            raise ToolError("File operation failed. Check permissions, file locks and disk space.") from exc
 
     return checked
 
@@ -69,11 +77,12 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
     @server.tool(annotations=READ)
     @_report_errors
     def tina_status() -> dict[str, object]:
-        """Get installation, workspace and mode. Desktop mode also lists eligible editors."""
+        """Get installation, workspace and mode. Desktop mode lists editors and result diagrams."""
         return {
             "workspace": str(root), "tina_home": str(home) if home else None,
             "version": installed, "desktop_enabled": enable_desktop,
             "editors": list(desktop.editors(exe).values()) if enable_desktop and exe else [],
+            "diagrams": list(desktop.diagrams(exe).values()) if enable_desktop and exe else [],
         }
 
     @server.tool(annotations=READ)
@@ -124,6 +133,19 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
         return summarize(files.read_file(path, files.EXPORT_BYTES), offset, limit)
 
     if enable_desktop and exe:
+        import diagram_export
+
+        @server.tool(annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,
+        ))
+        async def tina_extract_results(
+            diagram_id: Annotated[str, Field(pattern="^[a-f0-9]{24}$")],
+            offset: Offset = 0, limit: Limit = 25,
+        ) -> dict[str, object]:
+            """Export a verified open diagram page to a new text file and return samples and extrema."""
+            with _tool_errors():
+                return await diagram_export.extract(exe, root, diagram_id, offset, limit)
+
         @server.tool(annotations=ToolAnnotations(
             read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,
         ))
