@@ -125,10 +125,10 @@ class OperatingPoint(unittest.TestCase):
 
     def test_table_titles_do_not_capture_plots(self):
         for title in ["Voltages/Currents", "Demo - Table of DC Results", "DC Results"]:
-            self.assertTrue(desktop._matches_title(title, desktop.WindowKind.DC_TABLE))
-            self.assertFalse(desktop._matches_title(title, desktop.WindowKind.DIAGRAM))
-        self.assertFalse(desktop._matches_title("Demo - DC result1", desktop.WindowKind.DC_TABLE))
-        self.assertTrue(desktop._matches_title("Demo - DC result1", desktop.WindowKind.DIAGRAM))
+            self.assertTrue(desktop.matches_title(title, desktop.WindowKind.DC_TABLE))
+            self.assertFalse(desktop.matches_title(title, desktop.WindowKind.DIAGRAM))
+        self.assertFalse(desktop.matches_title("Demo - DC result1", desktop.WindowKind.DC_TABLE))
+        self.assertTrue(desktop.matches_title("Demo - DC result1", desktop.WindowKind.DIAGRAM))
 
 
 class Boundaries(unittest.TestCase):
@@ -206,7 +206,7 @@ class AnalysisMenus(unittest.TestCase):
     def test_stale_editor_never_receives_command(self):
         with (patch.object(desktop, "editors", return_value={1: {"editor_id": "old"}}),
               patch.object(desktop.win32gui, "GetMenu", return_value=self.menu),
-              patch.object(desktop, "_editor", return_value={"editor_id": "new"}),
+              patch.object(desktop, "editor_window", return_value={"editor_id": "new"}),
               patch.object(desktop.win32gui, "PostMessage") as send):
             with self.assertRaisesRegex(ValueError, "changed"):
                 desktop.request(Path("TINA.EXE"), "old", desktop.Analysis.DC_TABLE)
@@ -216,7 +216,7 @@ class AnalysisMenus(unittest.TestCase):
         editor = {"editor_id": "selected", "title": "Demo - Schematic Editor"}
         with (patch.object(desktop, "editors", return_value={22: editor}),
               patch.object(desktop.win32gui, "GetMenu", return_value=self.menu),
-              patch.object(desktop, "_editor", return_value=editor),
+              patch.object(desktop, "editor_window", return_value=editor),
               patch.object(desktop.win32gui, "PostMessage") as send):
             result = desktop.request(Path("TINA.EXE"), "selected", desktop.Analysis.DC_TABLE)
             send.assert_called_once_with(22, desktop.win32con.WM_COMMAND, 101, 0)

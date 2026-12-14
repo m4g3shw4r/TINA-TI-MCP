@@ -32,6 +32,14 @@ class WindowKind(StrEnum):
     DC_TABLE = "table_id"
 
 
+# English settings captions in QSMANUAL.PDF, pp. 51, 52 and 55.
+SETTINGS_TITLES = {
+    Analysis.DC_SWEEP: "dc transfer characteristic",
+    Analysis.AC_TRANSFER: "ac transfer characteristic",
+    Analysis.TRANSIENT: "transient analysis",
+}
+
+
 # TI SBOU052A, section 4. Captions vary slightly between releases.
 _PATHS = {
     Analysis.DC_TABLE: (("dc analysis",), ("table of dc results",)),
@@ -80,11 +88,13 @@ def command_id(menu: int, analysis: Analysis) -> int:
     return item.wID
 
 
-def _matches_title(title: str, kind: WindowKind) -> bool:
+def matches_title(title: str, kind: WindowKind) -> bool:
     """Distinguish DC tables from plots, including captions prefixed by a circuit."""
     name = title.rsplit(" - ", 1)[-1].strip().casefold()
     if kind == WindowKind.EDITOR:
         return "schematic editor" in title.casefold()
+    if name in SETTINGS_TITLES.values():
+        return False
     if name in {"voltages/currents", "voltages / currents", "dc voltages/currents",
                 "table of dc results", "dc results"}:
         return kind == WindowKind.DC_TABLE
@@ -97,7 +107,7 @@ def _window(hwnd: int, exe: Path, *, kind: WindowKind, allow_disabled: bool = Fa
     if not win32gui.IsWindowVisible(hwnd) or (not allow_disabled and not win32gui.IsWindowEnabled(hwnd)):
         return None
     title = win32gui.GetWindowText(hwnd)
-    if not _matches_title(title, kind):
+    if not matches_title(title, kind):
         return None
     _, pid = win32process.GetWindowThreadProcessId(hwnd)
     handle = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -111,9 +121,9 @@ def _window(hwnd: int, exe: Path, *, kind: WindowKind, allow_disabled: bool = Fa
     return {kind.value: token, "title": title}
 
 
-def _editor(hwnd: int, exe: Path) -> dict[str, str] | None:
-    """Return the editor identity only while the editor accepts input."""
-    return _window(hwnd, exe, kind=WindowKind.EDITOR)
+def editor_window(hwnd: int, exe: Path, *, allow_disabled: bool = False) -> dict[str, str] | None:
+    """Check the editor identity, including during its modal settings dialog if requested."""
+    return _window(hwnd, exe, kind=WindowKind.EDITOR, allow_disabled=allow_disabled)
 
 
 def diagram_window(hwnd: int, exe: Path, *, allow_disabled: bool = False) -> dict[str, str] | None:
@@ -159,16 +169,20 @@ def dc_tables(exe: Path) -> dict[int, dict[str, str]]:
     return _windows(exe, WindowKind.DC_TABLE)
 
 
+def selected_editor(exe: Path, editor_id: str) -> int:
+    """Find one current editor by ID or raise ValueError before dispatch."""
+    matches = [hwnd for hwnd, record in editors(exe).items() if record["editor_id"] == editor_id]
+    if len(matches) != 1:
+        raise ValueError("Editor unavailable or changed. Check tina_status and the circuit.")
+    return matches[0]
+
+
 def request(exe: Path, editor_id: str, analysis: Analysis) -> dict[str, str]:
     """Queue one allowed command for a matching editor. Never infer completion."""
     try:
-        matches = [hwnd for hwnd, record in editors(exe).items()
-                   if record["editor_id"] == editor_id]
-        if len(matches) != 1:
-            raise ValueError("Editor unavailable or changed. Check tina_status and the circuit.")
-        hwnd = matches[0]
+        hwnd = selected_editor(exe, editor_id)
         command = command_id(win32gui.GetMenu(hwnd), analysis)
-        current = _editor(hwnd, exe)
+        current = editor_window(hwnd, exe)
         if not current or current["editor_id"] != editor_id:
             raise ValueError("The selected schematic changed. Check tina_status again.")
         win32gui.PostMessage(hwnd, win32con.WM_COMMAND, command, 0)

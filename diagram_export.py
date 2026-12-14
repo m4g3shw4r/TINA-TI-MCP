@@ -6,7 +6,6 @@ from ctypes import wintypes
 from pathlib import Path
 import secrets
 import time
-from threading import Lock
 
 import pywintypes
 import win32con as con
@@ -20,8 +19,6 @@ import files
 from dc_table import parse_dc_table
 from results import summarize
 
-# One modal export per server. Never queue another action behind a user dialog.
-_EXPORT_LOCK = Lock()
 TIMEOUT_SECONDS = 15
 POLL_SECONDS = 0.15
 MESSAGE_TIMEOUT_MS = 750
@@ -56,7 +53,7 @@ def _send(hwnd: int, message: int, size: int, buffer: ctypes.Array) -> int:
     return result.value
 
 
-def _text(hwnd: int) -> str:
+def control_text(hwnd: int) -> str:
     """Read a short dialog field, rejecting truncation."""
     buffer = ctypes.create_unicode_buffer(512)
     if _send(hwnd, con.WM_GETTEXT, len(buffer), buffer) >= len(buffer) - 1:
@@ -71,7 +68,7 @@ def _dc_save_button(owner: int) -> int:
     def collect(hwnd: int, _: object) -> bool:
         if (gui.IsWindowVisible(hwnd) and gui.IsWindowEnabled(hwnd)
                 and gui.GetClassName(hwnd).casefold() in {"button", "tbutton", "tbitbtn"}):
-            caption = _text(hwnd).replace("&", "").rstrip(".… ").casefold()
+            caption = control_text(hwnd).replace("&", "").rstrip(".… ").casefold()
             if caption in {"save", "save as", "save to file", "save as text", "save to text file"}:
                 buttons.append(hwnd)
         return True
@@ -115,10 +112,10 @@ def _controls(dialog: int, explicit_text: bool) -> tuple[int, int]:
             parent = gui.GetParent(hwnd)
             if ident == FILENAME_EDIT or gui.GetDlgCtrlID(parent) == FILENAME_COMBO:
                 edits.append(hwnd)
-        elif kind == "button" and ident == con.IDOK and _text(hwnd).replace("&", "").casefold() == "save":
+        elif kind == "button" and ident == con.IDOK and control_text(hwnd).replace("&", "").casefold() == "save":
             buttons.append(hwnd)
         elif kind == "combobox" and ident == FILE_TYPE_COMBO:
-            types.append(_text(hwnd).casefold())
+            types.append(control_text(hwnd).casefold())
         return True
 
     gui.EnumChildWindows(dialog, collect, None)
@@ -135,7 +132,7 @@ def _save(owner: int, dialog: int, path: Path, explicit_text: bool) -> None:
     if not _send(edit, con.WM_SETTEXT, 0, ctypes.create_unicode_buffer(str(path))):
         raise ValueError("TINA refused the generated filename.")
     if (_dialogs(owner) != [dialog] or _controls(dialog, explicit_text) != (edit, button)
-            or _text(edit) != str(path) or path.exists() or path.is_symlink() or path.is_junction()):
+            or control_text(edit) != str(path) or path.exists() or path.is_symlink() or path.is_junction()):
         raise ValueError("Export target changed. Inspect the dialog before retrying.")
     gui.PostMessage(button, con.BM_CLICK, 0, 0)
 
@@ -212,8 +209,6 @@ async def extract(exe: Path, root: Path, result_id: str, offset: int, limit: int
         discover, parse, prefix = desktop.diagrams, summarize, "tina"
     else:
         raise ValueError("Only plots and DC tables can be exported.")
-    if not _EXPORT_LOCK.acquire(blocking=False):
-        raise ValueError("An export is already running. Wait for it to finish.")
     try:
         matches = [(h, d) for h, d in discover(exe).items() if d[kind.value] == result_id]
         if len(matches) != 1:
@@ -230,5 +225,3 @@ async def extract(exe: Path, root: Path, result_id: str, offset: int, limit: int
         return {**selected, "filename": path.name, **summary}
     except pywintypes.error as exc:
         raise ValueError("Windows export failed. Check TINA, permissions and the workspace.") from exc
-    finally:
-        _EXPORT_LOCK.release()

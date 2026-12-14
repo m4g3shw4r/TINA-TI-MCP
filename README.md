@@ -2,7 +2,7 @@
 
 This local [MCP](https://py.sdk.modelcontextprotocol.io/) server helps prepare circuits and read numeric simulation exports. It uses stdio. The client starts it on demand and closes it on disconnect. It never launches TINA, contacts hardware, opens network ports, or edits an existing circuit.
 
-**Default mode is offline.** It reads installed examples and version information from disk. Experimental desktop mode can request an analysis in an open TINA-TI 9 editor and automatically export and read a selected diagram or DC table. You still confirm simulation settings and check which result is active. Live TINA compatibility remains unverified.
+**Default mode is offline.** It reads installed examples and version information from disk. Experimental desktop mode can run an analysis in an open TINA-TI 9 editor, submit the current settings and return the exported readings in one MCP call. Live TINA compatibility remains unverified.
 
 ## Connect
 
@@ -62,7 +62,30 @@ Use one reading per line with a label, whitespace or a separator (`=`, `:`, `;`)
 
 ## Experimental Windows analysis and extraction
 
-Only use a trusted, disposable schematic. Add `'--desktop'` to the server argument list and reconnect when ready. This registers `tina_request_analysis`, `tina_extract_results` and `tina_extract_dc_table`. Remove the flag and reconnect to disable desktop access.
+Only use a trusted, disposable schematic. Add `'--desktop'` to the server argument list and reconnect when ready. Remove the flag and reconnect to disable desktop access. No tool launches TINA or opens a circuit. Desktop actions can open dialogs and change focus.
+
+### Run and extract in one call
+
+Open the schematic in the English TINA-TI 9 editor. Check the active tab, settings and filters. Close unrelated prompts. Use `tina_status` to identify the editor. Ask the MCP client to run the following workflow.
+
+> Check tina_status and verify that Demo is the only open schematic editor. Call tina_run_analysis once with its editor_id, analysis set to transient, timeout_seconds set to 30 and limit set to 10. Use TINA's current settings. Report the filename, trace names, sample count and extrema. If it fails, show the error and stop.
+
+| `analysis` | Expected new result | Returned data |
+|---|---|---|
+| `dc_table` | Voltages/Currents table | Signed readings and counts by kind |
+| `dc_sweep` | DC plot | Samples and extrema |
+| `ac_transfer` | AC plot | Samples and extrema for the active page |
+| `transient` | TR or transient plot | Samples and extrema |
+
+`tina_run_analysis` posts one analysis command. It can press OK once in a recognized settings dialog owned by the editor. The dialog captions follow the installed `QSMANUAL.PDF`, pages 51, 52 and 55. The tool leaves all values as configured. Use the separate tools below if you want to adjust or confirm settings yourself.
+
+The server records visible windows before dispatch. It requires one matching new result in the editor's process and UI thread, with the same identity on two successive checks. Leave the circuit and windows unchanged during the run. A window identity cannot prove which simulation produced its contents. A plot reused in an already visible window is skipped, even if its title changes. Multiple matching results or unexpected prompts can prevent automatic selection.
+
+The response includes `status` set to `extracted`, the editor ID and title, analysis, result ID and title, filename and parsed data. `settings_confirmed` indicates whether the tool submitted a dialog. Check simulation validity separately. Use `offset` and `limit` for the returned page. Retrieve additional pages from the saved file without rerunning the simulation.
+
+`timeout_seconds` controls the post-dispatch wait for a result, from 1 to 40 seconds, default 30. Export has a separate 15-second wait. Allow at least 60 seconds on the MCP client for both waits and processing. Only one desktop action can run at a time per server. Cancellation stops further automation but cannot undo a posted command or stop TINA's solver. After cancellation, timeout or an error, inspect TINA and `tina_status` before retrying. If TINA reused a window, verify its contents and use the separate extraction tool.
+
+### Request and extract separately
 
 1. Open the copy in the English TINA-TI 9 schematic editor. Check the active tab and close modal dialogs.
 2. Call `tina_status`. Confirm the intended title and use its current `editor_id`. Keep the selected tab unchanged. Captions cannot distinguish two tabs with identical titles.
@@ -77,7 +100,7 @@ The installed TINA 9 help under Diagram Window → File → Export describes tex
 
 Leave the selected result unchanged during export. The adapter requires a native File → Export menu for plots or one enabled Save button for DC tables, followed by a classic Windows Save dialog owned by that window. It rejects conflicting file types and never approves replacement prompts. Only one export runs per server. The adapter waits up to 15 seconds for the dialog and matching exclusive reads of a fresh file. Timeout, cancellation or an unsupported dialog can leave a dialog or file behind. Inspect TINA before retrying.
 
-Run `.\.venv\Scripts\python.exe -B -m unittest test_export test_server.OperatingPoint -v` for the offline extraction tests. They use private Windows menus, simulated dialogs and synthetic files. To verify live compatibility later, compare a real DC export against the dialog with the same filters, checking labels, row count, signs and units. For plots compare sample count, trace names and extrema against a manual export.
+Run `.\.venv\Scripts\python.exe -B -m unittest test_simulation -v` for the offline workflow tests. They call the MCP server with private Windows menus, simulated dialogs and synthetic files. The full suite also tests the standalone tools and offline stdio connection. To verify live compatibility later, run each analysis on a disposable example with known settings. Compare a real DC export against the dialog with the same filters, checking labels, row count, signs and units. For plots compare sample count, trace names and extrema against a manual export.
 
 ## Trust boundary
 

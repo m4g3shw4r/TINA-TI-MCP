@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from functools import wraps
 import os
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Literal
 
 from mcp.server import MCPServer
@@ -26,6 +27,9 @@ Name = Annotated[str, Field(min_length=1, max_length=180)]
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False,
                          idempotent_hint=False, open_world_hint=False)
+DESKTOP_ACTION = ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                 idempotent_hint=False, open_world_hint=True)
+EditorId = Annotated[str, Field(pattern="^[a-f0-9]{24}$")]
 
 
 @contextmanager
@@ -143,40 +147,63 @@ def build_server(workspace: Path, home: Path | None, enable_desktop: bool) -> MC
 
     if enable_desktop and exe:
         import diagram_export
+        import simulation
 
-        @server.tool(annotations=ToolAnnotations(
-            read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,
-        ))
+        # Serialize mutating desktop tools for this server without queuing stale work.
+        desktop_lock = Lock()
+
+        @contextmanager
+        def desktop_action() -> Iterator[None]:
+            """Hold the desktop across dispatch, optional settings and export."""
+            with _tool_errors():
+                if not desktop_lock.acquire(blocking=False):
+                    raise ValueError("TINA automation is busy. Wait for the current operation.")
+                try:
+                    yield
+                finally:
+                    desktop_lock.release()
+
+        @server.tool(annotations=DESKTOP_ACTION)
+        async def tina_run_analysis(
+            editor_id: EditorId, analysis: desktop.Analysis,
+            timeout_seconds: Annotated[int, Field(ge=1, le=40, strict=True)] = 30,
+            offset: Offset = 0, limit: Limit = 25,
+        ) -> dict[str, object]:
+            """Run once with TINA's current settings, accept a matching setup dialog and export a new result.
+
+            Verify the editor first. The analysis timeout excludes the separate 15-second export wait.
+            Do not automatically retry after an error. Inspect TINA for pending dialogs or reused results.
+            """
+            with desktop_action():
+                return await simulation.run(exe, root, editor_id, analysis, timeout_seconds, offset, limit)
+
+        @server.tool(annotations=DESKTOP_ACTION)
         async def tina_extract_dc_table(
             table_id: Annotated[str, Field(pattern="^[a-f0-9]{24}$")],
             offset: Offset = 0, limit: Limit = 25,
         ) -> dict[str, object]:
             """Save a selected DC table and return readings in V and A. Active filters may limit rows."""
-            with _tool_errors():
+            with desktop_action():
                 return await diagram_export.extract(
                     exe, root, table_id, offset, limit, kind=desktop.WindowKind.DC_TABLE,
                 )
 
-        @server.tool(annotations=ToolAnnotations(
-            read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,
-        ))
+        @server.tool(annotations=DESKTOP_ACTION)
         async def tina_extract_results(
             diagram_id: Annotated[str, Field(pattern="^[a-f0-9]{24}$")],
             offset: Offset = 0, limit: Limit = 25,
         ) -> dict[str, object]:
             """Export a verified open diagram page to a new text file and return samples and extrema."""
-            with _tool_errors():
+            with desktop_action():
                 return await diagram_export.extract(exe, root, diagram_id, offset, limit)
 
-        @server.tool(annotations=ToolAnnotations(
-            read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True,
-        ))
-        @_report_errors
+        @server.tool(annotations=DESKTOP_ACTION)
         def tina_request_analysis(
-            editor_id: Annotated[str, Field(pattern="^[a-f0-9]{24}$")], analysis: desktop.Analysis,
+            editor_id: EditorId, analysis: desktop.Analysis,
         ) -> dict[str, object]:
             """Queue an analysis in the selected editor after user confirmation. May open a dialog."""
-            return desktop.request(exe, editor_id, analysis)
+            with desktop_action():
+                return desktop.request(exe, editor_id, analysis)
 
     return server
 

@@ -24,7 +24,7 @@ POINT = b"VP_1 5 V\r\nVP_2 2.5 V\r\nV_R1[1,2] 2.5V\r\nI_VG1[1,0] -2.5mA\r\n"
 
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 only")
-class DiagramExport(unittest.IsolatedAsyncioTestCase):
+class ExportFixture(unittest.IsolatedAsyncioTestCase):
     """Model one File > Export > Text menu and its owned Save dialog."""
 
     def setUp(self):
@@ -112,6 +112,10 @@ class DiagramExport(unittest.IsolatedAsyncioTestCase):
             cb(child, arg) for child in (buttons if h == self.owner else (self.edit, self.button))
         ]
 
+
+class DiagramExport(ExportFixture):
+    """Check the independently callable export tools."""
+
     async def test_dc_extraction_matches_reopening_saved_file(self):
         self.select_dc_table([self.dc_save])
         status = await self.server.call_tool("tina_status", {})
@@ -195,11 +199,13 @@ class DiagramExport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target.read_bytes(), b"old")
 
     async def test_cancel_releases_lock_without_another_click(self):
+        args = {"diagram_id": DIAGRAM["diagram_id"]}
         with patch.object(export, "_export", new=AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
-                await self.extract()
+                await self.server.call_tool("tina_extract_results", args)
         self.post.assert_not_called()
-        self.assertEqual((await self.extract())["row_count"], 3)
+        result = await self.server.call_tool("tina_extract_results", args)
+        self.assertEqual(result.structured_content["row_count"], 3)
 
     async def test_unverified_format_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "format"):
@@ -214,7 +220,7 @@ class DiagramExport(unittest.IsolatedAsyncioTestCase):
         gui.GetDlgCtrlID.side_effect = {
             self.edit: export.FILENAME_EDIT, self.button: con.IDOK, combo: export.FILE_TYPE_COMBO,
         }.__getitem__
-        self.mock(export, "_text", side_effect={self.button: "Save", combo: "Bitmap (*.bmp)"}.__getitem__)
+        self.mock(export, "control_text", side_effect={self.button: "Save", combo: "Bitmap (*.bmp)"}.__getitem__)
         with self.assertRaisesRegex(ValueError, "format"):
             await self.extract()
         self.assertEqual(self.post.call_count, 1)
